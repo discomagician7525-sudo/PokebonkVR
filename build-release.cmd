@@ -14,7 +14,7 @@ if "%SDK%"=="" set "SDK=D:\Android\Sdk"
 set "BT=%SDK%\build-tools\36.0.0"
 set "ANDROID_JAR=%SDK%\platforms\android-36\android.jar"
 set "NDK=%SDK%\ndk\27.2.12479018"
-set "APK=%OUT%\PokeBonkVR-1.1.1.apk"
+set "APK=%OUT%\PokeBonkVR-1.2.apk"
 set "JAVAC=javac"
 set "JAR=jar"
 if not "%JAVA_HOME%"=="" (

@@ -17,18 +17,28 @@ import java.util.ArrayList;
 final class Panels {
     static final int KB_W = 1000, KB_H = 360;
     static final int WR_W = 600, WR_H = 660;  // the menu panel on the player's right
-    static final int SET_W = 720, SET_H = 990;
+    static final int SET_W = 720, SET_H = 1062;
 
     /** Settings rows, top to bottom; each has a label, a value and a left and right arrow. The last one is a tick box. */
     static final String[] SETTING_LABELS = {"Resolution", "Game sharpness", "Interface size", "Theme", "Volume", "Glow",
-            "Brightness", "Contrast", "Room", "Room light", "Screen has no\nobstructions"};
-    static final int CHECK_ROW = 10;
+            "Brightness", "Contrast", "Room", "Room light", "Pointer ball", "Screen has no\nobstructions"};
+    static final int CHECK_ROW = 11;
+    static final int BALL_ROW = 10;
     static final int SET_ROW_TOP = 90, SET_ROW_H = 72;
     static final int SET_RELOAD = 100, SET_CLOSE = 101;
 
-    /** The menu's six buttons, two across and three down. */
-    static final int MENU_KEYBOARD = 0, MENU_SETTINGS = 1, MENU_HOME = 2, MENU_RECENTER = 3, MENU_RELOAD = 4, MENU_UPDATE = 5;
+    /** The menu's buttons: six in two columns, then one wide one at the bottom. */
+    static final int MENU_KEYBOARD = 0, MENU_SETTINGS = 1, MENU_HOME = 2, MENU_RECENTER = 3, MENU_RELOAD = 4, MENU_UPDATE = 5,
+            MENU_GUIDE = 6;
     static final int MENU_BUTTONS_H = 570;  // the buttons fill this much of the panel's height; the hint is below
+    static final int MENU_ROWS = 4;
+
+    /** The setup guide's buttons (returned by tutorialAt) and what its control row is. */
+    static final int TUT_BACK = 300, TUT_NEXT = 301, TUT_SKIP = 302, TUT_LEFT = 303, TUT_RIGHT = 304, TUT_TOGGLE = 305;
+    static final int CTRL_NONE = 0, CTRL_ARROWS = 1, CTRL_TOGGLE = 2;
+    private static final RectF T_BACK = new RectF(30, 860, 250, 960), T_SKIP = new RectF(275, 885, 445, 945),
+            T_NEXT = new RectF(470, 860, 690, 960), T_LEFT = new RectF(40, 690, 170, 800), T_RIGHT = new RectF(550, 690, 680, 800),
+            T_TOGGLE = new RectF(40, 690, 680, 800);
 
     static final int NORMAL = 0, SHIFT = 1, CLOSE = 2, SYMBOLS = 3, LETTERS = 4;
 
@@ -202,6 +212,12 @@ final class Panels {
         return -1;
     }
 
+    /** A little handle: hold the trigger on the bar it sits in to move the panel. */
+    private void gripPill(Canvas c, float cx, float cy) {
+        fill.setColor(Color.rgb(110, 104, 160));
+        c.drawRoundRect(new RectF(cx - 48, cy - 4, cx + 48, cy + 4), 4, 4, fill);
+    }
+
     /** The settings panel: a row per setting with its current value between two arrows, and two buttons at the bottom. */
     ByteBuffer drawSettings(String[] values, int hover) {
         Canvas c = new Canvas(setBitmap);
@@ -210,6 +226,7 @@ final class Panels {
         text.setColor(Color.WHITE);
         text.setTextSize(44);
         c.drawText("Settings", 28, 66, text);
+        gripPill(c, SET_W / 2f, 12);
         // credits, top right
         text.setTextAlign(Paint.Align.RIGHT);
         text.setColor(Color.rgb(150, 146, 190));
@@ -290,23 +307,270 @@ final class Panels {
             return -1;
         }
         int col = x < WR_W / 2f ? 0 : 1;
-        int row = (int) (y / (MENU_BUTTONS_H / 3f));
-        return row * 2 + col;
+        int row = (int) (y / (MENU_BUTTONS_H / (float) MENU_ROWS));
+        return row >= 3 ? MENU_GUIDE : row * 2 + col;
     }
 
+    /** Which setup-guide button is at a point on the picture, or -1. */
+    int tutorialAt(float u, float v, int control, boolean hasBack, boolean hasNext, boolean hasSkip) {
+        float x = u * SET_W, y = v * SET_H;
+        if (hasBack && T_BACK.contains(x, y)) {
+            return TUT_BACK;
+        }
+        if (hasNext && T_NEXT.contains(x, y)) {
+            return TUT_NEXT;
+        }
+        if (hasSkip && T_SKIP.contains(x, y)) {
+            return TUT_SKIP;
+        }
+        if (control == CTRL_ARROWS) {
+            if (T_LEFT.contains(x, y)) {
+                return TUT_LEFT;
+            }
+            if (T_RIGHT.contains(x, y)) {
+                return TUT_RIGHT;
+            }
+        } else if (control == CTRL_TOGGLE && T_TOGGLE.contains(x, y)) {
+            return TUT_TOGGLE;
+        }
+        return -1;
+    }
+
+    /** Text broken into lines that fit maxW; returns the y after the last line. */
+    private float wrapText(Canvas c, String s, float x, float y, float maxW, float lineH) {
+        for (String para : s.split("\n", -1)) {
+            if (para.isEmpty()) {
+                y += lineH * 0.55f;
+                continue;
+            }
+            StringBuilder line = new StringBuilder();
+            for (String w : para.split(" ")) {
+                String t = line.length() == 0 ? w : line + " " + w;
+                if (text.measureText(t) > maxW && line.length() > 0) {
+                    c.drawText(line.toString(), x, y, text);
+                    y += lineH;
+                    line = new StringBuilder(w);
+                } else {
+                    line = new StringBuilder(t);
+                }
+            }
+            c.drawText(line.toString(), x, y, text);
+            y += lineH;
+        }
+        return y;
+    }
+
+    private void button(Canvas c, RectF box, String label, boolean hot, int colour, float size) {
+        fill.setColor(hot ? Color.rgb(250, 200, 60) : colour);
+        c.drawRoundRect(box, 18, 18, fill);
+        edge.setColor(Color.rgb(160, 150, 220));
+        c.drawRoundRect(box, 18, 18, edge);
+        text.setTextAlign(Paint.Align.CENTER);
+        text.setColor(hot ? Color.BLACK : Color.WHITE);
+        text.setTextSize(size);
+        c.drawText(label, box.centerX(), box.centerY() + size * 0.35f, text);
+    }
+
+    /**
+     * The first-run setup guide, drawn on the settings panel's picture. A title and a few lines of words, one control (the
+     * setting being explained: arrows around its value, or a tick box), a status line, and Back / Skip / Next buttons.
+     * nextLabel null means there is no Next (the guide waits for the player to do something).
+     */
+    ByteBuffer drawTutorial(String title, String body, int index, int total, int control, String label, String value,
+                            boolean hasBack, String nextLabel, String status, boolean hasSkip, int hover) {
+        Canvas c = new Canvas(setBitmap);
+        c.drawColor(Color.rgb(20, 18, 34));
+        text.setTextAlign(Paint.Align.LEFT);
+        text.setColor(Color.rgb(150, 146, 190));
+        text.setTextSize(26);
+        c.drawText("PokeBonk VR setup  -  step " + (index + 1) + " of " + total, 30, 50, text);
+        gripPill(c, SET_W / 2f, 12);
+        fill.setColor(Color.rgb(54, 48, 84));
+        c.drawRoundRect(new RectF(30, 70, SET_W - 30, 84), 7, 7, fill);
+        fill.setColor(Color.rgb(250, 200, 60));
+        c.drawRoundRect(new RectF(30, 70, 30 + (SET_W - 60) * (index + 1f) / total, 84), 7, 7, fill);
+
+        text.setColor(Color.WHITE);
+        text.setTextSize(48);
+        float y = wrapText(c, title, 30, 170, SET_W - 60, 56);
+        text.setColor(Color.rgb(222, 218, 245));
+        text.setTextSize(32);
+        wrapText(c, body, 30, y + 22, SET_W - 60, 44);
+
+        if (control == CTRL_ARROWS) {
+            text.setTextAlign(Paint.Align.CENTER);
+            text.setColor(Color.rgb(205, 200, 235));
+            text.setTextSize(28);
+            c.drawText(label, SET_W / 2f, 675, text);
+            button(c, T_LEFT, "<", hover == TUT_LEFT, Color.rgb(70, 100, 150), 56);
+            button(c, T_RIGHT, ">", hover == TUT_RIGHT, Color.rgb(70, 100, 150), 56);
+            text.setTextAlign(Paint.Align.CENTER);
+            text.setColor(Color.WHITE);
+            text.setTextSize(44);
+            c.drawText(value, SET_W / 2f, 760, text);
+        } else if (control == CTRL_TOGGLE) {
+            boolean on = "1".equals(value);
+            fill.setColor(hover == TUT_TOGGLE ? Color.rgb(250, 200, 60) : on ? Color.rgb(60, 130, 90) : Color.rgb(54, 48, 84));
+            c.drawRoundRect(T_TOGGLE, 18, 18, fill);
+            edge.setColor(Color.rgb(160, 150, 220));
+            c.drawRoundRect(T_TOGGLE, 18, 18, edge);
+            Paint tick = new Paint(Paint.ANTI_ALIAS_FLAG);
+            tick.setColor(hover == TUT_TOGGLE ? Color.BLACK : Color.WHITE);
+            tick.setStyle(Paint.Style.STROKE);
+            tick.setStrokeWidth(8);
+            RectF box = new RectF(70, 720, 120, 770);
+            c.drawRoundRect(box, 8, 8, tick);
+            if (on) {
+                c.drawLine(78, 746, 91, 760, tick);
+                c.drawLine(91, 760, 114, 728, tick);
+            }
+            text.setTextAlign(Paint.Align.LEFT);
+            text.setColor(hover == TUT_TOGGLE ? Color.BLACK : Color.WHITE);
+            text.setTextSize(34);
+            c.drawText(label + (on ? ": checked" : ": unchecked"), 145, 756, text);
+        }
+
+        if (status != null) {
+            text.setTextAlign(Paint.Align.CENTER);
+            text.setColor(Color.rgb(250, 200, 60));
+            text.setTextSize(28);
+            wrapText(c, status, SET_W / 2f, 826, SET_W - 60, 32);
+        }
+        if (hasBack) {
+            button(c, T_BACK, "Back", hover == TUT_BACK, Color.rgb(78, 66, 110), 36);
+        }
+        if (hasSkip) {
+            button(c, T_SKIP, "Skip setup", hover == TUT_SKIP, Color.rgb(54, 48, 84), 26);
+        }
+        if (nextLabel != null) {
+            button(c, T_NEXT, nextLabel, hover == TUT_NEXT, Color.rgb(60, 130, 90), 36);
+        }
+        text.setTextAlign(Paint.Align.CENTER);
+        setBytes.clear();
+        setBitmap.copyPixelsToBuffer(setBytes);
+        setBytes.rewind();
+        return setBytes;
+    }
+
+    /**
+     * The controls page of the setup guide: the two Touch controllers with a line from every button to what it does.
+     * (The pad names are the standard gamepad's: the game sees the controllers as one.)
+     */
+    ByteBuffer drawControlsMap(int index, int total, boolean hasBack, int hover) {
+        Canvas c = new Canvas(setBitmap);
+        c.drawColor(Color.rgb(20, 18, 34));
+        text.setTextAlign(Paint.Align.LEFT);
+        text.setColor(Color.rgb(150, 146, 190));
+        text.setTextSize(26);
+        c.drawText("PokeBonk VR setup  -  step " + (index + 1) + " of " + total, 30, 50, text);
+        gripPill(c, SET_W / 2f, 12);
+        fill.setColor(Color.rgb(54, 48, 84));
+        c.drawRoundRect(new RectF(30, 70, SET_W - 30, 84), 7, 7, fill);
+        fill.setColor(Color.rgb(250, 200, 60));
+        c.drawRoundRect(new RectF(30, 70, 30 + (SET_W - 60) * (index + 1f) / total, 84), 7, 7, fill);
+        text.setColor(Color.WHITE);
+        text.setTextSize(48);
+        c.drawText("Your controls", 30, 160, text);
+        text.setColor(Color.rgb(222, 218, 245));
+        text.setTextSize(27);
+        c.drawText("What each button does while you play. They light up as you press.", 30, 205, text);
+
+        Paint line = new Paint(Paint.ANTI_ALIAS_FLAG);
+        line.setColor(Color.rgb(250, 200, 60));
+        line.setStrokeWidth(3);
+        for (int hand = 0; hand < 2; hand++) {
+            boolean left = hand == 0;
+            float x0 = left ? 205 : 385, top = 250;
+            float edgeX = left ? 198 : 522;  // where the label column starts
+            // the body
+            RectF body = new RectF(x0, top, x0 + 130, top + 360);
+            fill.setColor(Color.rgb(46, 42, 66));
+            c.drawRoundRect(body, 55, 55, fill);
+            edge.setColor(Color.rgb(160, 150, 220));
+            c.drawRoundRect(body, 55, 55, edge);
+            // the Poke Ball plate (decoration)
+            fill.setColor(Color.rgb(200, 40, 50));
+            c.drawCircle(x0 + 65, top + 112, 38, fill);
+            fill.setColor(Color.rgb(240, 240, 240));
+            c.drawArc(new RectF(x0 + 27, top + 74, x0 + 103, top + 150), 0, 180, true, fill);
+            // parts: {x, y, label row y, label}
+            String[] names = left
+                    ? new String[] {"Left trigger\n(game action)", "Pause / menu", "Move\n(press: L3)", "Y: back / cancel", "X: select / confirm", "Left grip\n(left bumper)"}
+                    : new String[] {"Right trigger\n(game action)", null, "Look / scroll\n(press: R3)", "B: back / cancel", "A: select / confirm", "Hold: peek the\nmap in the game"};
+            float[][] spot = {
+                {x0 + (left ? 30 : 100), top + 6},          // trigger, on the front edge
+                {x0 + 24, top + 70},                         // menu button
+                {x0 + 65, top + 112},                        // thumbstick
+                {x0 + (left ? 92 : 42), top + 215},          // upper face button
+                {x0 + (left ? 42 : 92), top + 262},          // lower face button
+                {left ? x0 : x0 + 130, top + 320}};          // grip, on the outer edge
+            float[] rowY = {top + 14, top + 74, top + 126, top + 215, top + 262, top + 330};
+            for (int i = 0; i < 6; i++) {
+                if (names[i] == null) {
+                    continue;
+                }
+                float px = spot[i][0], py = spot[i][1];
+                float lx = edgeX + (left ? 0 : 0), ly = rowY[i];
+                // part
+                if (i == 2) {
+                    fill.setColor(Color.rgb(90, 86, 130));
+                    c.drawCircle(px, py, 26, fill);
+                    fill.setColor(Color.WHITE);
+                    c.drawCircle(px, py, 13, fill);
+                } else if (i == 3 || i == 4) {
+                    fill.setColor(Color.rgb(90, 86, 130));
+                    c.drawCircle(px, py, 19, fill);
+                } else if (i == 1) {
+                    fill.setColor(Color.rgb(90, 86, 130));
+                    c.drawCircle(px, py, 10, fill);
+                } else if (i == 0) {
+                    fill.setColor(Color.rgb(90, 86, 130));
+                    c.drawRoundRect(new RectF(px - 26, py - 8, px + 26, py + 8), 8, 8, fill);
+                } else {
+                    fill.setColor(Color.rgb(90, 86, 130));
+                    c.drawRoundRect(new RectF(px - 8, py - 34, px + 8, py + 34), 8, 8, fill);
+                }
+                c.drawLine(px, py, lx + (left ? 6 : -6), ly, line);
+                c.drawCircle(px, py, 4, line);
+                text.setColor(Color.WHITE);
+                text.setTextSize(22);
+                text.setTextAlign(left ? Paint.Align.RIGHT : Paint.Align.LEFT);
+                String[] two = names[i].split("\n");
+                float tx = left ? lx - 4 : lx + 4 + 0;
+                for (int k = 0; k < two.length; k++) {
+                    text.setColor(k == 0 ? Color.WHITE : Color.rgb(170, 166, 205));
+                    c.drawText(two[k], tx, ly + 7 + k * 26, text);
+                }
+            }
+        }
+        text.setTextAlign(Paint.Align.CENTER);
+        text.setColor(Color.rgb(222, 218, 245));
+        text.setTextSize(27);
+        wrapText(c, "Want to point at menus? Reach a hand to your right shoulder. Put the ball back to get your controllers again.",
+                SET_W / 2f, 700, SET_W - 70, 36);
+        button(c, T_BACK, "Back", hover == TUT_BACK, Color.rgb(78, 66, 110), 36);
+        button(c, T_SKIP, "Skip setup", hover == TUT_SKIP, Color.rgb(54, 48, 84), 26);
+        button(c, T_NEXT, "Next", hover == TUT_NEXT, Color.rgb(60, 130, 90), 36);
+        text.setTextAlign(Paint.Align.CENTER);
+        setBytes.clear();
+        setBitmap.copyPixelsToBuffer(setBytes);
+        setBytes.rewind();
+        return setBytes;
+    }
     /**
      * The menu on the player's right, worked with the laser: keyboard, settings, home, recenter, reload and the update
      * button (whose words say what it is doing). hover is the button under the laser, or -1.
      */
-    ByteBuffer drawMenu(boolean keyboardOpen, boolean settingsOpen, int hover, String updateLabel) {
+    ByteBuffer drawMenu(boolean keyboardOpen, boolean settingsOpen, int hover, String updateLabel, String note) {
         Canvas c = new Canvas(wrBitmap);
         c.drawColor(Color.rgb(20, 18, 34));
         text.setTextAlign(Paint.Align.CENTER);
-        String[] names = {"Keyboard", "Settings", "Home", "Recenter", "Reload", updateLabel};
-        boolean[] lit = {keyboardOpen, settingsOpen, false, false, false, false};
-        float cw = WR_W / 2f, ch = MENU_BUTTONS_H / 3f;
-        for (int i = 0; i < 6; i++) {
-            RectF box = new RectF((i % 2) * cw + 10, (i / 2) * ch + 10, (i % 2 + 1) * cw - 10, (i / 2 + 1) * ch - 10);
+        String[] names = {"Keyboard", "Settings", "Home", "Recenter", "Reload", updateLabel, "Setup guide"};
+        boolean[] lit = {keyboardOpen, settingsOpen, false, false, false, false, false};
+        float cw = WR_W / 2f, ch = MENU_BUTTONS_H / (float) MENU_ROWS;
+        for (int i = 0; i < 7; i++) {
+            RectF box = i == MENU_GUIDE ? new RectF(10, 3 * ch + 10, WR_W - 10, 4 * ch - 10)
+                    : new RectF((i % 2) * cw + 10, (i / 2) * ch + 10, (i % 2 + 1) * cw - 10, (i / 2 + 1) * ch - 10);
             fill.setColor(i == hover ? Color.rgb(250, 200, 60) : lit[i] ? Color.rgb(60, 130, 90) : Color.rgb(54, 48, 84));
             c.drawRoundRect(box, 20, 20, fill);
             edge.setColor(Color.rgb(160, 150, 220));
@@ -322,8 +586,14 @@ final class Panels {
         }
         text.setColor(Color.rgb(150, 146, 190));
         text.setTextSize(22);
-        c.drawText("Reach right: grab the Poke Ball to point,", WR_W / 2f, MENU_BUTTONS_H + 36, text);
-        c.drawText("put it back to play with the controllers", WR_W / 2f, MENU_BUTTONS_H + 64, text);
+        gripPill(c, WR_W / 2f, MENU_BUTTONS_H + 22);
+        if (note != null) {
+            text.setColor(Color.rgb(250, 200, 60));
+            c.drawText(note, WR_W / 2f, MENU_BUTTONS_H + 62, text);
+        } else {
+            c.drawText("Poke Ball zone: over your right shoulder", WR_W / 2f, MENU_BUTTONS_H + 56, text);
+            c.drawText("Hold the trigger on the bar above to move this", WR_W / 2f, MENU_BUTTONS_H + 82, text);
+        }
         wrBytes.clear();
         wrBitmap.copyPixelsToBuffer(wrBytes);
         wrBytes.rewind();

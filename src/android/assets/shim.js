@@ -194,6 +194,155 @@
     }, 300);
   } catch (e) {}
 
+  // ---- sound: the game wakes its audio only on a real click or key press, so with no click there is no music. Once the
+  // loading screen is gone, look for a spot where a tap does nothing and tell the app (QVRAUDIO tap u v); the app taps there
+  // once, which counts as that click. Audio contexts are noted as they are made, and resumed whenever they are suspended. ----
+  try {
+    var audioCtxs = [];
+    ['AudioContext', 'webkitAudioContext'].forEach(function (name) {
+      var Real = window[name];
+      if (!Real || Real.__qvr) return;
+      var Wrapped = function (a, b) {
+        var c = new Real(a, b);
+        audioCtxs.push(c);
+        return c;
+      };
+      Wrapped.prototype = Real.prototype;
+      Wrapped.__qvr = 1;
+      try { window[name] = Wrapped; } catch (e) {}
+    });
+    var emptySpot = function () {
+      var W = window.innerWidth, H = window.innerHeight;
+      var blocked = 'a,button,input,select,textarea,label,summary,canvas,[role=button],[role=tab],[role=link],[onclick],[tabindex]';
+      for (var pass = 0; pass < 2; pass++) {  // first choice: a spot on something that holds nothing clickable at all
+        for (var gy = 1; gy < 14; gy++) {
+          for (var gx = 1; gx < 23; gx++) {
+            var x = W * gx / 23, y = H * gy / 14;
+            var el = document.elementFromPoint(x, y);
+            if (!el) continue;
+            if (el.closest && el.closest(blocked)) continue;
+            if (getComputedStyle(el).cursor === 'pointer') continue;
+            if (pass === 0 && el.querySelector && el.querySelector(blocked)) continue;
+            return [x / W, y / H];
+          }
+        }
+      }
+      return null;
+    };
+    var audioTries = 0, audioTapAt = 0, audioQuiet = false;
+    setInterval(function () {
+      try {
+        var suspended = false, running = false;
+        audioCtxs.forEach(function (c) {
+          if (c.state === 'suspended') {
+            suspended = true;
+            try { c.resume().catch(function () {}); } catch (e) {}
+          } else if (c.state === 'running') running = true;
+        });
+        if (running && !suspended) {
+          if (!audioQuiet) { audioQuiet = true; console.log('QVRAUDIO running'); }
+          return;
+        }
+        audioQuiet = false;
+        var t = (document.body && document.body.innerText) || '';
+        var ready = document.readyState === 'complete' && t.length > 80 && !/loading|cargando/i.test(t.slice(0, 300));
+        if (!ready) return;
+        var now = performance.now();
+        if (audioTries === 0 || (audioTries < 4 && suspended && now - audioTapAt > 3000)) {
+          var spot = emptySpot();
+          if (spot) {
+            audioTries++;
+            audioTapAt = now;
+            console.log('QVRAUDIO tap ' + spot[0].toFixed(4) + ' ' + spot[1].toFixed(4) + ' contexts=' + audioCtxs.length +
+                        ' suspended=' + suspended);
+          }
+        }
+      } catch (e) {}
+    }, 700);
+  } catch (e) {}
+
+  // ---- drop-down lists: the browser's own list opens in a separate window that this headset view never shows, so a
+  // tapped <select> looked dead. Draw the list in the page instead (same options, same change events) ----
+  try {
+    var dd = null, ddFor = null, ddAt = 0;
+    var closeDd = function () {
+      if (dd && dd.parentNode) dd.parentNode.removeChild(dd);
+      dd = null; ddFor = null;
+    };
+    var openDd = function (sel) {
+      closeDd();
+      ddAt = Date.now();
+      var r = sel.getBoundingClientRect();
+      var vw = window.innerWidth, vh = window.innerHeight;
+      dd = document.createElement('div');
+      dd.setAttribute('data-qvr-dd', '1');
+      var below = vh - r.bottom, above = r.top;
+      var maxH = Math.max(120, Math.min(vh * 0.55, Math.max(below, above) - 12));
+      var st = dd.style;
+      st.cssText = 'position:fixed;z-index:2147483647;box-sizing:border-box;overflow-y:auto;overscroll-behavior:contain;' +
+        'background:#1b1830;color:#fff;border:2px solid #a89cf0;border-radius:10px;box-shadow:0 8px 30px rgba(0,0,0,.6);' +
+        'font:600 ' + Math.max(15, Math.min(22, r.height * 0.7)) + 'px system-ui,sans-serif;padding:4px;';
+      st.left = Math.max(4, Math.min(r.left, vw - Math.max(r.width, 160) - 4)) + 'px';
+      st.minWidth = Math.max(r.width, 160) + 'px';
+      st.maxHeight = maxH + 'px';
+      if (below >= Math.min(maxH, 220) || below >= above) st.top = Math.min(r.bottom + 2, vh - 40) + 'px';
+      else st.bottom = (vh - r.top + 2) + 'px';
+      var opts = sel.options, cur = sel.selectedIndex, curEl = null;
+      for (var i = 0; i < opts.length; i++) {
+        (function (i) {
+          var o = opts[i];
+          var row = document.createElement('div');
+          row.textContent = o.label || o.text || o.value;
+          row.style.cssText = 'padding:10px 14px;border-radius:7px;cursor:pointer;white-space:nowrap;' +
+            (o.disabled ? 'opacity:.4;' : '') + (i === cur ? 'background:#3c8a5c;' : '');
+          if (i === cur) curEl = row;
+          row.addEventListener('mouseenter', function () { if (i !== sel.selectedIndex) row.style.background = '#4a4380'; });
+          row.addEventListener('mouseleave', function () { row.style.background = i === sel.selectedIndex ? '#3c8a5c' : ''; });
+          var pick = function (e) {
+            e.preventDefault(); e.stopPropagation();
+            if (o.disabled) return;
+            sel.selectedIndex = i;
+            try { sel.dispatchEvent(new Event('input', { bubbles: true })); } catch (x) {}
+            try { sel.dispatchEvent(new Event('change', { bubbles: true })); } catch (x) {}
+            closeDd();
+          };
+          row.addEventListener('click', pick);
+          row.addEventListener('touchend', pick);
+          dd.appendChild(row);
+        })(i);
+      }
+      (document.body || document.documentElement).appendChild(dd);
+      ddFor = sel;
+      if (curEl) { try { dd.scrollTop = Math.max(0, curEl.offsetTop - dd.clientHeight / 2); } catch (x) {} }
+    };
+    var selOf = function (e) {
+      var t = e.target;
+      if (!t || !t.closest) return null;
+      var s = t.closest('select');
+      if (!s || s.multiple || s.disabled || (s.size && s.size > 1)) return null;
+      return s;
+    };
+    var swallow = function (e) { if (selOf(e)) { try { e.preventDefault(); } catch (x) {} } };
+    ['mousedown', 'pointerdown', 'touchstart'].forEach(function (n) {
+      document.addEventListener(n, function (e) {
+        if (dd && !(e.target && e.target.closest && e.target.closest('[data-qvr-dd]'))) { if (!selOf(e)) closeDd(); }
+        swallow(e);
+      }, { capture: true, passive: false });
+    });
+    var activate = function (e) {
+      var s = selOf(e);
+      if (!s) return;
+      try { e.preventDefault(); e.stopPropagation(); } catch (x) {}
+      if (Date.now() - ddAt < 350) return;   // the touch and its click arrive as one tap
+      if (dd && ddFor === s) { closeDd(); return; }
+      openDd(s);
+    };
+    document.addEventListener('touchend', activate, { capture: true, passive: false });
+    document.addEventListener('click', activate, { capture: true, passive: false });
+    window.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeDd(); }, true);
+    window.addEventListener('resize', closeDd);
+  } catch (e) {}
+
   // ---- a short status line every few seconds, picked up by the app (and sent to the PC) ----
   setInterval(function () {
     try {
@@ -221,3 +370,4 @@
     } catch (e) {}
   }, 3000);
 })();
+

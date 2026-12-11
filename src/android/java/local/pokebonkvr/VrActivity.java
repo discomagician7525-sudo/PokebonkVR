@@ -114,6 +114,10 @@ public class VrActivity extends Activity {
 
     private static native void nativeRecenter();
 
+    private static native void nativeSetTutorial(boolean on);
+
+    private static native void nativeSetBall(int skin);
+
     private static native void nativeSetControllerModel(int hand, float[] verts, float[] head, int w, int h, ByteBuffer tex);
 
     private static native void nativeSetRoom(int slot, int width, int height, java.nio.ByteBuffer pixels);
@@ -207,6 +211,9 @@ public class VrActivity extends Activity {
         brightIdx = clampIdx(prefs.getInt("bright", 5), BRIGHTS.length);
         contrastIdx = clampIdx(prefs.getInt("contrast", 3), CONTRASTS.length);
         unobstructed = prefs.getBoolean("unobstructed", true);
+        playMs = prefs.getLong("playMs", 0);
+        ballIdx = Math.max(0, Math.min(prefs.getInt("ball", 0), Math.max(0, ballsUnlocked() - 1)));
+        nativeSetBall(ballIdx);
         SW = RES[resIdx][0];
         SH = RES[resIdx][1];
         computeView();
@@ -219,11 +226,30 @@ public class VrActivity extends Activity {
         root = new FrameLayout(this);
         root.addView(web, new FrameLayout.LayoutParams(VW, VH));
         setContentView(root);
+        if (!prefs.getBoolean("tutorialDone", false)) {  // the first time: the setup guide opens by itself
+            tutorialActive = true;
+            tutStep = 0;
+            settingsOpen = true;
+            nativeSetTutorial(true);
+        }
         pushPanels();
         nativeSetUi(keyboardOpen, pointerMode, settingsOpen);
         nativeStart(this);
         updateRoom();
         web.loadDataWithBaseURL(null, SPLASH_HTML, "text/html", "utf-8", null);
+        final android.os.Handler ticker = new android.os.Handler(getMainLooper());
+        ticker.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (instance != VrActivity.this) {
+                    return;
+                }
+                if (resumedAt > 0) {
+                    playTick();
+                }
+                ticker.postDelayed(this, 30000);
+            }
+        }, 30000);
         new android.os.Handler(getMainLooper()).postDelayed(() -> {
             if (instance == this && web != null) {
                 web.loadUrl(HOME);
@@ -389,6 +415,7 @@ public class VrActivity extends Activity {
                     return;
                 }
                 padSent = false;
+                audioTaps = 0;
                 pageStartedAt = SystemClock.uptimeMillis();
                 v.evaluateJavascript(pageConfig() + shim, null);
             }
@@ -400,6 +427,7 @@ public class VrActivity extends Activity {
                 }
                 padSent = false;
                 v.evaluateJavascript(pageConfig() + shim, null);
+                giveFocus();
                 // if the page started before the script was in (so it chose its light look), switch an automatic theme to dark
                 if (themeIdx == 0) {
                     v.evaluateJavascript("try{var h=document.documentElement;if(h&&h.dataset.themePref==='auto'&&h.dataset.theme==='light')"
@@ -412,6 +440,10 @@ public class VrActivity extends Activity {
             @Override
             public boolean onConsoleMessage(ConsoleMessage m) {
                 String text = m.message() == null ? "" : m.message();
+                if (text.startsWith("QVRAUDIO ")) {
+                    audioNote(text.substring(9).trim());
+                    return true;
+                }
                 if (text.startsWith("QVRPLAY ")) {
                     try { playStateChanged(Integer.parseInt(text.substring(8).trim())); } catch (NumberFormatException ignored) { }
                     return true;
@@ -432,6 +464,45 @@ public class VrActivity extends Activity {
                 request.deny();
             }
         });
+    }
+
+    /** The page counts as focused (a page with focus is allowed to start its sound), without anyone having to click it first. */
+    private void giveFocus() {
+        if (web == null) {
+            return;
+        }
+        web.requestFocus();
+        web.dispatchWindowFocusChanged(true);
+        web.onResume();
+    }
+
+    private int audioTaps;
+    private long audioTapAt;
+
+    /**
+     * The page says its loading screen is over and sound has not started (the game only wakes its audio on a real click or key).
+     * One finger tap on an empty spot (the page picks the spot) counts as that click, so music and sounds play from the start.
+     * Taps are only sent while no pointer press is going on, and only a few times per page.
+     */
+    private void audioNote(String note) {
+        if (note.startsWith("tap ")) {
+            String[] p = note.split(" ");
+            if (p.length >= 3 && audioTaps < 4 && !mouseDown && SystemClock.uptimeMillis() - audioTapAt > 2500) {
+                try {
+                    float u = Float.parseFloat(p[1]), v = Float.parseFloat(p[2]);
+                    audioTaps++;
+                    audioTapAt = SystemClock.uptimeMillis();
+                    giveFocus();
+                    final float x = u * VW, y = v * VH;
+                    mouse(true, x, y);
+                    web.postDelayed(() -> mouse(false, x, y), 110);
+                    addDiag("audio: tapped an empty spot to start the sound (" + note + ")");
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        } else {
+            addDiag("audio: " + note);
+        }
     }
 
     /** The phone browser string, turned into a desktop one so the game shows its desktop layout. */
@@ -567,6 +638,9 @@ public class VrActivity extends Activity {
         if (holding != pointerMode) {
             setPointerMode(holding);
         }
+        if (tutorialActive) {
+            tutorialPose(holding);
+        }
 
         if (pointerMode) {
             sendPad(null);
@@ -578,8 +652,185 @@ public class VrActivity extends Activity {
                 hoverKey = -1;
                 redrawKeyboard();
             }
-            sendPad(s);
+            sendPad(tutorialActive ? null : s);  // the game does not get button presses while the guide is open
         }
+    }
+
+    // ---- the first-run setup guide (drawn on the settings panel's picture, in front of the player) ------------------
+
+    // ---- pointer ball skins: unlocked by hours spent in the app ----------------------------------------------------
+
+    static final String[] BALL_NAMES = {"Poke Ball", "Great Ball", "Ultra Ball", "Premier Ball", "Luxury Ball", "Heal Ball",
+            "Net Ball", "Nest Ball", "Dive Ball", "Repeat Ball", "Timer Ball", "Quick Ball", "Dusk Ball", "Cherish Ball",
+            "Master Ball"};
+    /** Hours in the app that unlock each one. The Master Ball takes sixty. */
+    static final double[] BALL_HOURS = {0, 1, 3, 5, 8, 11, 15, 19, 23, 27, 32, 38, 44, 52, 60};
+    private int ballIdx;
+    private long playMs;          // time spent in the app so far, saved
+    private long resumedAt;       // when this stretch began (0 while paused)
+    private String ballNote;      // "New ball unlocked: ..." for the menu
+
+    private long totalPlayMs() {
+        return playMs + (resumedAt > 0 ? SystemClock.elapsedRealtime() - resumedAt : 0);
+    }
+
+    private int ballsUnlocked() {
+        double hours = totalPlayMs() / 3600000.0;
+        int n = 0;
+        for (int i = 0; i < BALL_HOURS.length; i++) {
+            if (hours >= BALL_HOURS[i]) {
+                n = i + 1;
+            }
+        }
+        return n;
+    }
+
+    /** Called every half minute: saves the time and announces a ball that has just been unlocked. */
+    private void playTick() {
+        int seen = prefs.getInt("ballsSeen", 1);
+        int now = ballsUnlocked();
+        SharedPreferences.Editor e = prefs.edit();
+        e.putLong("playMs", totalPlayMs());
+        if (now > seen) {
+            ballNote = "New ball unlocked: " + BALL_NAMES[now - 1] + "!";
+            e.putInt("ballsSeen", now);
+            redrawMenu();
+        }
+        e.apply();
+    }
+
+    /** The "Pointer ball" row shows the chosen ball. */
+    private String ballValue() {
+        return BALL_NAMES[ballIdx];
+    }
+
+    private String ballUnlockHint() {
+        int n = ballsUnlocked();
+        if (n >= BALL_NAMES.length) {
+            return "All balls unlocked!";
+        }
+        double hoursLeft = BALL_HOURS[n] - totalPlayMs() / 3600000.0;
+        String left = hoursLeft >= 1 ? Math.round(hoursLeft) + " h" : Math.max(1, Math.round(hoursLeft * 60)) + " min";
+        return "Next: " + BALL_NAMES[n] + " in " + left;
+    }
+
+    private boolean tutorialActive;
+    private int tutStep;
+    private boolean tutSawRelease;
+    private int hoverTut = -1;
+    private boolean tutLastHolding;
+
+    private void startTutorial() {
+        tutorialActive = true;
+        tutStep = 0;
+        tutSawRelease = false;
+        hoverTut = -1;
+        keyboardOpen = false;
+        settingsOpen = true;
+        nativeSetTutorial(true);
+        pushPanels();
+        nativeSetUi(keyboardOpen, pointerMode, settingsOpen);
+    }
+
+    private void finishTutorial() {
+        tutorialActive = false;
+        settingsOpen = false;
+        hoverTut = -1;
+        hoverSet = -1;
+        prefs.edit().putBoolean("tutorialDone", true).apply();
+        nativeSetTutorial(false);
+        pushPanels();
+        nativeSetUi(keyboardOpen, pointerMode, settingsOpen);
+    }
+
+    /** The guide's steps that wait for the player to grab or put back the Poke Ball move on by themselves. */
+    private void tutorialPose(boolean holding) {
+        boolean changed = holding != tutLastHolding;
+        tutLastHolding = holding;
+        if (tutStep == Tutorial.GRAB && holding) {
+            tutStep = Tutorial.POINTER;
+            changed = true;
+        } else if (tutStep == Tutorial.POINTER && !holding) {
+            tutStep = Tutorial.GRAB;  // let go before clicking Next: there is no pointer to click with, so ask again
+            changed = true;
+        } else if (tutStep == Tutorial.PUT_BACK) {
+            if (!holding && !tutSawRelease) {
+                tutSawRelease = true;
+                changed = true;
+            } else if (holding && tutSawRelease) {
+                tutStep = Tutorial.MAP;
+                changed = true;
+            }
+        }
+        if (changed) {
+            redrawSettings();
+        }
+    }
+
+    private int tutControl(Tutorial.Step st) {
+        return st.row < 0 ? Panels.CTRL_NONE : st.row == Panels.CHECK_ROW ? Panels.CTRL_TOGGLE : Panels.CTRL_ARROWS;
+    }
+
+    private void drawTutorialPanel() {
+        Tutorial.Step st = Tutorial.STEPS[tutStep];
+        int total = Tutorial.STEPS.length;
+        boolean last = tutStep == total - 1;
+        String label = st.row >= 0 ? Panels.SETTING_LABELS[st.row].replace("\n", " ") : null;
+        String value = st.row >= 0 ? settingValues()[st.row] : null;
+        String status = null;
+        if (tutStep == Tutorial.GRAB) {
+            status = "Waiting for you to grab the Poke Ball...";
+        } else if (tutStep == Tutorial.PUT_BACK) {
+            status = tutSawRelease ? "Now grab the Poke Ball again" : "Waiting for you to put it back...";
+        } else if (!pointerMode) {
+            status = "Grab the Poke Ball again to continue";
+        } else if (st.row == Panels.BALL_ROW) {
+            status = ballUnlockHint();
+        }
+        if (tutStep == Tutorial.MAP) {
+            nativeSetPanel(2, Panels.SET_W, Panels.SET_H, panels.drawControlsMap(tutStep, total, true, hoverTut));
+            return;
+        }
+        nativeSetPanel(2, Panels.SET_W, Panels.SET_H, panels.drawTutorial(st.title, st.body, tutStep, total, tutControl(st), label,
+                value, tutStep >= Tutorial.MAP, st.wait ? null : last ? "Let's bonk!" : "Next", status,
+                !st.wait && !last, hoverTut));
+    }
+
+    private void tutorialPointer(float u, float v, boolean click) {
+        Tutorial.Step st = Tutorial.STEPS[tutStep];
+        boolean last = tutStep == Tutorial.STEPS.length - 1;
+        int code = panels.tutorialAt(u, v, tutControl(st), tutStep >= Tutorial.MAP, !st.wait, !st.wait && !last);
+        if (code != hoverTut) {
+            hoverTut = code;
+            redrawSettings();
+        }
+        if (!click || code < 0) {
+            return;
+        }
+        switch (code) {
+            case Panels.TUT_BACK:
+                tutStep = tutStep == Tutorial.MAP ? Tutorial.POINTER : tutStep - 1;
+                break;
+            case Panels.TUT_NEXT:
+                if (last) {
+                    finishTutorial();
+                    return;
+                }
+                tutStep++;
+                tutSawRelease = false;
+                break;
+            case Panels.TUT_SKIP:
+                finishTutorial();
+                return;
+            case Panels.TUT_LEFT:
+                changeSetting(st.row * 2);
+                return;
+            default:  // right arrow or the tick box
+                changeSetting(st.row * 2 + 1);
+                return;
+        }
+        hoverTut = -1;
+        redrawSettings();
     }
 
     // ---- gamepad ------------------------------------------------------------------------------------------------
@@ -644,6 +895,15 @@ public class VrActivity extends Activity {
         if (hoverKey != -1) {
             hoverKey = -1;
             redrawKeyboard();
+        }
+        if (panel == 3 && tutorialActive) {  // the setup guide
+            releaseMouse();
+            tutorialPointer(u, v, edgeDown);
+            return;
+        }
+        if (hoverTut != -1) {
+            hoverTut = -1;
+            redrawSettings();
         }
         if (panel == 3) {  // the settings panel
             releaseMouse();
@@ -828,7 +1088,15 @@ public class VrActivity extends Activity {
                 setKeyboard(!keyboardOpen);
                 break;
             case Panels.MENU_SETTINGS:
-                setSettings(!settingsOpen);
+                if (tutorialActive) {  // leaving the guide for the ordinary settings
+                    finishTutorial();
+                    setSettings(true);
+                } else {
+                    setSettings(!settingsOpen);
+                }
+                break;
+            case Panels.MENU_GUIDE:
+                startTutorial();
                 break;
             case Panels.MENU_HOME:
                 web.loadUrl(HOME);
@@ -848,7 +1116,7 @@ public class VrActivity extends Activity {
     }
 
     private void redrawMenu() {
-        nativeSetPanel(1, Panels.WR_W, Panels.WR_H, panels.drawMenu(keyboardOpen, settingsOpen, hoverMenu, updateLabel));
+        nativeSetPanel(1, Panels.WR_W, Panels.WR_H, panels.drawMenu(keyboardOpen, settingsOpen, hoverMenu, updateLabel, ballNote));
     }
 
     /**
@@ -869,8 +1137,8 @@ public class VrActivity extends Activity {
                     }
                     ByteBuffer bb = ByteBuffer.wrap(bin).order(java.nio.ByteOrder.LITTLE_ENDIAN);
                     int count = bb.getInt();
-                    float[] head = new float[8];
-                    for (int i = 0; i < 8; i++) {
+                    float[] head = new float[72];
+                    for (int i = 0; i < 72; i++) {
                         head[i] = bb.getFloat();
                     }
                     float[] verts = new float[count * 9];
@@ -920,7 +1188,7 @@ public class VrActivity extends Activity {
         pointerMode = on;
         if (!on) {
             keyboardOpen = false;
-            settingsOpen = false;
+            settingsOpen = tutorialActive;  // the setup guide stays up while the ball is put down
             releaseMouse();
         }
         pushPanels();
@@ -942,6 +1210,10 @@ public class VrActivity extends Activity {
     }
 
     private void redrawSettings() {
+        if (tutorialActive) {
+            drawTutorialPanel();
+            return;
+        }
         nativeSetPanel(2, Panels.SET_W, Panels.SET_H, panels.drawSettings(settingValues(), hoverSet));
     }
 
@@ -1065,7 +1337,7 @@ public class VrActivity extends Activity {
         return new String[] {RES_NAMES[resIdx], SHARP_NAMES[sharpIdx], UI_NAMES[uiIdx], THEME_NAMES[themeIdx],
                 volumePercent() + "%", GLOW_NAMES[glowIdx], Math.round(BRIGHTS[brightIdx] * 100) + "%",
                 Math.round(CONTRASTS[contrastIdx] * 100) + "%", roomName(), ROOM_LIGHT_NAMES[roomLightIdx],
-                unobstructed ? "1" : "0"};
+                ballValue(), unobstructed ? "1" : "0"};
     }
 
     /** The values the page needs at the start: its layout width in CSS pixels, its pixel ratio and the theme. */
@@ -1182,6 +1454,15 @@ public class VrActivity extends Activity {
                 save.putInt("roomlight", roomLightIdx);
                 updateRoom();
                 break;
+            case 10: {
+                int n = Math.max(1, ballsUnlocked());
+                ballIdx = Math.floorMod(ballIdx + dir, n);
+                save.putInt("ball", ballIdx);
+                nativeSetBall(ballIdx);
+                ballNote = null;
+                redrawMenu();
+                break;
+            }
             default:
                 unobstructed = !unobstructed;
                 save.putBoolean("unobstructed", unobstructed);
@@ -1197,6 +1478,11 @@ public class VrActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        if (resumedAt > 0) {
+            playMs = totalPlayMs();
+            resumedAt = 0;
+            prefs.edit().putLong("playMs", playMs).apply();
+        }
         CookieManager.getInstance().flush();
         web.onPause();
     }
@@ -1204,6 +1490,7 @@ public class VrActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        resumedAt = SystemClock.elapsedRealtime();
         web.onResume();
     }
 
@@ -1216,3 +1503,4 @@ public class VrActivity extends Activity {
         Process.killProcess(Process.myPid());
     }
 }
+

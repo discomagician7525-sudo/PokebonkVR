@@ -2,9 +2,9 @@
 rem Builds the folder to upload to Cloudflare Pages: site\ (page, headers, version.json, the APK). Run after build-release.cmd.
 setlocal
 set "ROOT=%~dp0"
-set "NAME=1.1.1"
-set "CODE=3"
-set "NOTES=Real Quest 2 and Quest 3 controller models with a Poke Ball plate."
+set "NAME=1.2"
+set "CODE=4"
+set "NOTES=Pointer ball skins that unlock with play time, controllers that show your presses, a setup guide with a controls map, a movable settings panel, and dropdown lists that work."
 set "APK=%ROOT%build-release\PokeBonkVR-%NAME%.apk"
 if not exist "%APK%" (echo Build first: build-release.cmd & exit /b 1)
 if exist "%ROOT%site" rmdir /s /q "%ROOT%site"

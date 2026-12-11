@@ -1,4 +1,4 @@
-﻿# Development notes
+# Development notes
 
 How PokeBonk VR works, what was tried along the way, and what to know before changing it. Written for anyone picking the
 project up (including CHARCHER). Tested on a Meta Quest 3S; the other supported headsets are untested.
@@ -73,6 +73,9 @@ browsing the zone pickers, which is intended.
 | 1.2 | Auto room fix (the pad class is absent in pointer mode, so "playing" cannot be inferred from it). |
 | 1.3 | Real landmark models per room. |
 | **Release 1.0** | Clean public build: launches straight into VR, credits splash, PokÃ© Ball icon, no test tooling. |
+| **Release 1.1** | Poke Ball pointer stations, right-side menu, display settings (brightness, contrast), updater. |
+| **Release 1.1.1** | Real Quest 2 / Quest 3 controller models (immersive-web/webxr-input-profiles, MIT) with a Poke Ball plate. |
+| **Release 1.2** | Hands, ball and laser drawn over menus and the game; the Poke Ball zone over the right shoulder; draggable settings/menu panels (hold the trigger on the bar); setup guide with a controls map; pointer ball skins unlocked by hours in the app (15 balls, Master Ball at 60 h); controllers animate button, stick, trigger and grip presses; round Poke Ball plate paint and a round laser; in-page drop-down lists (the browser's own popup is not visible in the headset view); audio wake-up tap after load. |
 
 ## Known gaps and ideas
 

@@ -1,8 +1,9 @@
-﻿// Bakes the Quest controller models (from vendor/controllers/*.glb, MIT, WebXR input-profiles) into what the app loads:
+// Bakes the Quest controller models (from vendor/controllers/*.glb, MIT, WebXR input-profiles) into what the app loads:
 //   src/android/assets/ctl/<name>.bin  : int32 vertex count, then per vertex 9 floats
 //                                        position(3) normal(3) uv(2) part(1), in the controller's grip space
 //   src/android/assets/ctl/<name>.tex  : the model's colour texture (PNG or JPEG bytes)
-// part: 0 body, 1 thumbstick (painted as the Poke Ball button), 2 face buttons / other small parts
+// part: 0 body, 1 thumbstick (painted as the Poke Ball button), 2 other small parts, 3 trigger, 4 squeeze, 5 lower face button (A/X), 6 upper face button (B/Y)
+// header: 72 floats (see below): where the plate and thumbstick are, and how each moving part moves when pressed
 // Run:  node tools\bake-controllers.js
 const fs = require('fs');
 const path = require('path');
@@ -48,6 +49,7 @@ const inDir = path.join(root, 'vendor', 'controllers');
 const outDir = path.join(root, 'src', 'android', 'assets', 'ctl');
 fs.mkdirSync(outDir, { recursive: true });
 
+function ident4() { return [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]; }
 function mul(a, b) { // column-major 4x4
   const r = new Array(16).fill(0);
   for (let c = 0; c < 4; c++) for (let rr = 0; rr < 4; rr++) {
@@ -100,12 +102,16 @@ function bake(name, file) {
 
   const verts = [];
   const names = [];
+  const worlds = {};   // node name -> world matrix
+  const byName = {};  // node name -> node
+  j.nodes.forEach(n => { if (n.name) byName[n.name] = n; });
   function visit(ni, parent) {
     const n = j.nodes[ni];
     const m = mul(parent, local(n));
+    if (n.name) worlds[n.name] = m;
     if (n.mesh !== undefined) {
       const nm = (n.name || '').toLowerCase();
-      const part = nm.includes('thumbstick') ? 1 : /button|trigger|squeeze/.test(nm) ? 2 : 0;
+      const part = nm.includes('thumbstick') ? 1 : nm === 'trigger' ? 3 : nm === 'squeeze' ? 4 : /^[ax]_button/.test(nm) ? 5 : /^[by]_button/.test(nm) ? 6 : /button|menu/.test(nm) ? 2 : 0;
       names.push(nm + '=' + part);
       const det = m[0] * (m[5] * m[10] - m[6] * m[9]) - m[4] * (m[1] * m[10] - m[2] * m[9]) + m[8] * (m[1] * m[6] - m[2] * m[5]);
       const flip = det < 0;
@@ -158,15 +164,77 @@ function bake(name, file) {
   if (!plate.length) { const ls = []; for (let i = 0; i < count; i++) { const v = verts.slice(i * 9, i * 9 + 9); if (v[8] === 0 && v[4] > 0.35) { const [r, g, b] = png.px(v[6] * png.w, v[7] * png.h); ls.push((0.3 * r + 0.59 * g + 0.11 * b) / 255); } } ls.sort((a, b) => a - b); console.log('  DEBUG up-facing body verts', ls.length, 'luma min/10%/50%/90%', ls[0], ls[Math.floor(ls.length*.1)], ls[Math.floor(ls.length*.5)], ls[Math.floor(ls.length*.9)]); let up=0; for (let i=0;i<count;i++){ if (verts[i*9+8]===0 && verts[i*9+4]>0.35) up++; } console.log('  normal.y>0.35 body verts', up); process.exit(1); }
   const cx = plate.reduce((s, v) => s + v[0], 0) / plate.length, cy = plate.reduce((s, v) => s + v[1], 0) / plate.length;
   const cz = plate.reduce((s, v) => s + v[2], 0) / plate.length;
-  const dist = plate.map(v => Math.hypot(v[0] - cx, v[2] - cz)).sort((a, b) => a - b);
+  // the plate's own plane: its average normal, and distances measured inside that plane (so a tilted plate is not squashed)
+  let nx = 0, ny = 0, nz = 0;
+  for (const v of plate) { nx += v[3]; ny += v[4]; nz += v[5]; }
+  const nl = Math.hypot(nx, ny, nz); nx /= nl; ny /= nl; nz /= nl;
+  const inPlane = (v) => { const rx = v[0] - cx, ry = v[1] - cy, rz = v[2] - cz, d = rx * nx + ry * ny + rz * nz;
+    return [rx - nx * d, ry - ny * d, rz - nz * d]; };
+  const dist = plate.map(v => Math.hypot(...inPlane(v))).sort((a, b) => a - b);
   const plateR = dist[Math.floor(dist.length * 0.97)];
+  // how round is the plate? extent along the thumbstick direction vs across it
+  const sdx = sx / sn - cx, sdz = sz / sn - cz;
+  let ex = [1e9, -1e9], ey = [1e9, -1e9];
+  const dl = Math.hypot(sdx, sdz) || 1, ux = sdx / dl, uz = sdz / dl;
+  for (const v of plate) { const p = inPlane(v); const a = p[0] * ux + p[2] * uz, b = p[0] * uz - p[2] * ux; ex = [Math.min(ex[0], a), Math.max(ex[1], a)]; ey = [Math.min(ey[0], b), Math.max(ey[1], b)]; }
+  console.log('  plate extent along stick', (ex[1] - ex[0]).toFixed(4), 'across', (ey[1] - ey[0]).toFixed(4), 'normal', [nx, ny, nz].map(x => +x.toFixed(3)).join(','));
   const stick = [sx / sn, top, sz / sn];
-  // header: count, plate centre (3), plate radius, thumbstick centre (3) -- 8 floats after the count
-  const head = [cx, cy, cz, plateR, stick[0], stick[1], stick[2], 0];
-  const out = Buffer.alloc(4 + 32 + verts.length * 4);
+
+  // ---- how the moving parts move: each has an "unpressed" (min) and a "fully pressed" (max) node in the model ----
+  const pos = (m) => [m[12], m[13], m[14]];
+  const quatOf = (m) => { // rotation part (orthonormal columns) -> quaternion x,y,z,w
+    const tr = m[0] + m[5] + m[10]; let w, x, y, z;
+    if (tr > 0) { const s = Math.sqrt(tr + 1) * 2; w = s / 4; x = (m[6] - m[9]) / s; y = (m[8] - m[2]) / s; z = (m[1] - m[4]) / s; }
+    else if (m[0] > m[5] && m[0] > m[10]) { const s = Math.sqrt(1 + m[0] - m[5] - m[10]) * 2; w = (m[6] - m[9]) / s; x = s / 4; y = (m[4] + m[1]) / s; z = (m[8] + m[2]) / s; }
+    else if (m[5] > m[10]) { const s = Math.sqrt(1 + m[5] - m[0] - m[10]) * 2; w = (m[8] - m[2]) / s; x = (m[4] + m[1]) / s; y = s / 4; z = (m[9] + m[6]) / s; }
+    else { const s = Math.sqrt(1 + m[10] - m[0] - m[5]) * 2; w = (m[1] - m[4]) / s; x = (m[8] + m[2]) / s; y = (m[9] + m[6]) / s; z = s / 4; }
+    return [x, y, z, w];
+  };
+  const axisAngle = (q) => { // quaternion -> [ax, ay, az, angle]
+    let [x, y, z, w] = q; if (w < 0) { x = -x; y = -y; z = -z; w = -w; }
+    const s = Math.hypot(x, y, z); if (s < 1e-6) return [0, 0, 1, 0];
+    return [x / s, y / s, z / s, 2 * Math.atan2(s, w)];
+  };
+  const rotT = (m) => [m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]]; // transpose-free copy of 3x3 columns
+  const rot3mul = (m, v) => [m[0] * v[0] + m[4] * v[1] + m[8] * v[2], m[1] * v[0] + m[5] * v[1] + m[9] * v[2], m[2] * v[0] + m[6] * v[1] + m[10] * v[2]];
+  const find = (re, suffix) => { const k = Object.keys(worlds).find(n => re.test(n) && n.endsWith(suffix)); return k ? worlds[k] : null; };
+  // slot: [pivot(3), axis(3), angle, translation(3)] for one simple press (rotation about the node's origin plus a slide)
+  const press = (re) => {
+    const mn = find(re, '_pressed_min'), mx = find(re, '_pressed_max');
+    if (!mn || !mx) return [0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+    // rotation taken from the difference of the two orientations: R = Rmax * Rmin^T
+    const Rmin = [mn[0], mn[1], mn[2], 0, mn[4], mn[5], mn[6], 0, mn[8], mn[9], mn[10], 0, 0, 0, 0, 1];
+    const RminT = [mn[0], mn[4], mn[8], 0, mn[1], mn[5], mn[9], 0, mn[2], mn[6], mn[10], 0, 0, 0, 0, 1];
+    const Rmax = [mx[0], mx[1], mx[2], 0, mx[4], mx[5], mx[6], 0, mx[8], mx[9], mx[10], 0, 0, 0, 0, 1];
+    const aa = axisAngle(quatOf(mul(Rmax, RminT)));
+    const pm = pos(mn), px = pos(mx);
+    return [pm[0], pm[1], pm[2], aa[0], aa[1], aa[2], aa[3], px[0] - pm[0], px[1] - pm[1], px[2] - pm[2]];
+  };
+  const stickPress = press(/xr_standard_thumbstick/);
+  // the thumbstick's own tilt: axes in the frame of its press node
+  const F = find(/xr_standard_thumbstick/, '_pressed_value') || ident4();
+  function tilt(axisName) {
+    const nd = byName[axisName]; if (!nd || !nd.rotation) return [0, 0, 1, 0];
+    const [x, y, z, w] = nd.rotation; const aa = axisAngle([x, y, z, w]);
+    const v = rot3mul(F, [aa[0], aa[1], aa[2]]);
+    return [v[0], v[1], v[2], aa[3]];
+  }
+  const tx = tilt('xr_standard_thumbstick_xaxis_pressed_max'), ty = tilt('xr_standard_thumbstick_yaxis_pressed_max');
+  const stickPiv = pos(F);
+  const slots = [
+    [stickPiv[0], stickPiv[1], stickPiv[2], 0, 0, 1, 0, stickPress[7], stickPress[8], stickPress[9]],
+    press(/xr_standard_trigger/), press(/xr_standard_squeeze/), press(/^[ax]_button/), press(/^[by]_button/)];
+  const anim = [];
+  for (const s of slots) anim.push(...s);              // 50 floats
+  anim.push(tx[0], tx[1], tx[2], ty[0], ty[1], ty[2], tx[3], ty[3]); // 8 floats: stick tilt axes and angles
+  while (anim.length < 60) anim.push(0);
+  console.log('  moving parts: trigger', slots[1].slice(3, 7).map(x => +x.toFixed(3)).join(','), 'stick tilt', +tx[3].toFixed(3), +ty[3].toFixed(3));
+  // header: count, then 12 floats: plate centre (3), plate radius, thumbstick centre (3), unused, plate normal (3), unused
+  const head = [cx, cy, cz, plateR, stick[0], stick[1], stick[2], 0, nx, ny, nz, 0, ...anim];
+  const out = Buffer.alloc(4 + 72 * 4 + verts.length * 4);
   out.writeInt32LE(count, 0);
   head.forEach((x, i) => out.writeFloatLE(x, 4 + i * 4));
-  for (let i = 0; i < verts.length; i++) out.writeFloatLE(verts[i], 36 + i * 4);
+  for (let i = 0; i < verts.length; i++) out.writeFloatLE(verts[i], 4 + 72 * 4 + i * 4);
   fs.writeFileSync(path.join(outDir, name + '.bin'), out);
   console.log('  plate centre', [cx, cy, cz].map(x => +x.toFixed(4)).join(','), 'radius', +plateR.toFixed(4), 'plate verts', plate.length,
     'thumbstick', stick.map(x => +x.toFixed(4)).join(','), 'png', png.w + 'x' + png.h);
@@ -176,5 +244,6 @@ function bake(name, file) {
 }
 
 for (const n of ['quest2-left', 'quest2-right', 'quest3-left', 'quest3-right']) bake(n, path.join(inDir, n + '.glb'));
+
 
 
