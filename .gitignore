@@ -1,0 +1,32 @@
+# build output
+build-apk/
+build-release/
+*.apk
+*.aab
+*.so
+!vendor/openxr/unpacked/jni/arm64-v8a/libopenxr_loader.so
+
+# signing keys and passwords: never commit
+keys/
+*.jks
+*.keystore
+*-pass.txt
+
+# the author's private test tooling and logs (not part of the app)
+wifi/
+logs/
+empty-data/
+dev-archive/
+tools/
+start-wifi-server.cmd
+build-apk.cmd
+
+# vendor: only the arm64 loader and the headers are needed
+vendor/openxr/*.aar
+vendor/openxr/unpacked/jni/armeabi-v7a/
+vendor/openxr/unpacked/jni/x86/
+vendor/openxr/unpacked/jni/x86_64/
+vendor/openxr/unpacked/prefab/modules/openxr_loader/libs/android.armeabi-v7a/
+vendor/openxr/unpacked/prefab/modules/openxr_loader/libs/android.x86/
+vendor/openxr/unpacked/prefab/modules/openxr_loader/libs/android.x86_64/
+vendor/openxr/unpacked/prefab/modules/openxr_loader/libs/android.arm64-v8a/libopenxr_loader.so

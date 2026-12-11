@@ -1,0 +1,1023 @@
+package local.pokebonkvr;
+
+import android.app.Activity;
+import android.content.SharedPreferences;
+import android.graphics.Bitmap;
+import android.media.AudioManager;
+import android.graphics.Canvas;
+import android.graphics.SurfaceTexture;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.Process;
+import android.os.SystemClock;
+import android.util.Log;
+import android.view.Choreographer;
+import android.view.InputDevice;
+import android.view.KeyCharacterMap;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.Surface;
+import android.view.WindowManager;
+import android.webkit.ConsoleMessage;
+import android.webkit.CookieManager;
+import android.webkit.PermissionRequest;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.FrameLayout;
+import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * The VR screen. A WebView (kept at 1600 x 900 pixels) is drawn into a SurfaceTexture; the native side (xr.c) copies that
+ * into the curved screen in VR, reads the Touch controllers and hands them back here every frame. In game mode the
+ * controllers reach the page as a gamepad (see assets/shim.js); in pointer mode the right controller is a mouse and a
+ * keyboard can be opened. Only PokeBonk's own sites can be opened.
+ */
+public class VrActivity extends Activity {
+    private static final String TAG = "pokebonkvr";
+    static volatile int SW = 1600, SH = 900;  // the picture shown in VR, in pixels; changed from the settings panel
+    // The browser itself renders at VW x VH (the same shape, never bigger) and is stretched up to SW x SH when drawn, so
+    // the big ultrawide sizes stay smooth: it is the whole page that is expensive to draw, not only the game.
+    static volatile int VW = 1600, VH = 900;
+
+    // the settings panel's choices (each list is stepped through with the panel's arrows)
+    private static final int[][] RES = {{1600, 900}, {1920, 1080}, {2560, 1080}, {2560, 1440}, {3440, 1440}, {3840, 1080}};
+    private static final String[] RES_NAMES = {"1600x900  16:9", "1920x1080  16:9", "2560x1080  21:9", "2560x1440  16:9",
+            "3440x1440  21:9", "3840x1080  32:9"};
+    // "Auto" (index 0) limits the game's own picture to about 1.8 million pixels, however big the screen is: the
+    // big ultrawide sizes are shown by stretching a smaller picture, which keeps the game smooth
+    private static final float[] SHARP = {1f, 1f, 0.75f, 0.5f};
+    private static final String[] SHARP_NAMES = {"Auto", "Full", "Medium", "Low (fastest)"};
+    private static final float AUTO_PIXELS = 1.8e6f;
+    private static final int[] UI_CSS_HEIGHT = {900, 720, 576};  // the page's height in CSS pixels: more of them make everything smaller
+    private static final String[] UI_NAMES = {"Small", "Normal", "Large"};
+    private static final String[] THEMES = {"dark", "light"};
+    private static final String[] THEME_NAMES = {"Dark", "Light"};
+    private static final float[] GLOWS = {0f, 0.5f, 1f, 1.6f};
+    private static final String[] GLOW_NAMES = {"Off", "Low", "Normal", "High"};
+    private static final float[] ROOM_LIGHTS = {0.35f, 0.6f, 0.9f};
+    private static final String[] ROOM_LIGHT_NAMES = {"Dim", "Normal", "Bright"};
+    private static final Pattern ZONE_URL = Pattern.compile("/assets/(?:env/([a-z0-9_]+)/|(daycare)/)");
+    private int resIdx, sharpIdx, uiIdx = 1, themeIdx, glowIdx = 2;
+    // Room: 0 = follows the game (Auto), 1 = Off (the plain dark floor grid), 2 = the main-menu room, 3.. = a zone (Rooms.id(i - 3))
+    private int roomIdx, roomLightIdx = 1;
+    private static final long MENU_DELAY_MS = 2500;
+    private volatile boolean menuKnown;    // the page says a menu is showing (only known while a gamepad is in use)
+    private volatile long menuSince;
+    private volatile long pageStartedAt;
+    private volatile String autoZone;      // the zone the game last asked pictures of
+    private String shownRoom = "?";        // what the VR side is showing now ("" none, "lobby", or a zone id)
+    private int roomToken;                 // a newer choice makes an older, slower picture load give up
+    private final java.util.concurrent.ExecutorService roomLoader = java.util.concurrent.Executors.newSingleThreadExecutor();
+    private boolean settingsOpen;
+    private int hoverSet = -1;
+    private SurfaceTexture screenTex;
+    private SharedPreferences prefs;
+    static final String HOME = "https://pokebonk.com/?lang=en&touch=0";  // touch=0: no on-screen touch controls
+
+    static {
+        try {
+            System.loadLibrary("openxr_loader");
+        } catch (Throwable t) {
+            Log.e(TAG, "openxr_loader: " + t);
+        }
+        System.loadLibrary("pokebonkxr");
+    }
+
+    private static native void nativeStart(VrActivity activity);
+
+    private static native void nativeStop();
+
+    private static native void nativeSetPanel(int id, int w, int h, ByteBuffer rgba);
+
+    private static native void nativeSetUi(boolean keyboardOpen, boolean pointerMode, boolean settingsOpen);
+
+    private static native void nativeSetScreen(int width, int height);
+
+    private static native void nativeSetLook(float glow);
+
+    private static native void nativeSetRoom(int slot, int width, int height, java.nio.ByteBuffer pixels);
+
+    private static native void nativeSetRoomTheme(float[] colours, float light, boolean on, boolean lobby);
+
+    private static native void nativeSetModels(float[] verts, int[] ranges, float[] place, int count);
+
+    private static native void nativeSetSprites(float[] rects, float[] frames, int[] ranges, int atlasWidth, int atlasHeight);
+
+    private static volatile VrActivity instance;
+
+    private WebView web;
+    private FrameLayout root;
+    private Surface surface;
+    private String shim = "";
+    private volatile boolean running;
+    private final Panels panels = new Panels();
+
+    // what the user sees and does
+    private boolean keyboardOpen;
+    private boolean pointerMode;
+    private boolean shift;
+    private int hoverKey = -1;
+
+    // controller state, written by the VR thread
+    private volatile float[] latest;
+    private boolean trigDown, mouseDown, bothClicksDown, padSent, dragging;
+    private float pressX, pressY;
+    private float lastX, lastY;
+    private long downTime;
+    private String lastPadJs = "";
+
+    // diagnostics
+    private long statsAt;
+    private int drawn;
+
+    /** Status lines go to the system log only (nothing is stored or sent anywhere). */
+    private void addDiag(String line) {
+        Log.d(TAG, line);
+    }
+
+    /** The credits card shown on the big screen for a few seconds while the game gets ready. */
+    private static final String SPLASH_HTML = "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
+            + "<style>html,body{margin:0;height:100%;background:radial-gradient(ellipse at 50% 40%,#2b2760,#0d0c1f 70%);"
+            + "font-family:sans-serif;color:#fff;overflow:hidden}"
+            + ".w{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center}"
+            + ".ball{width:17vh;height:17vh;border-radius:50%;border:1.1vh solid #1c1a22;box-sizing:border-box;position:relative;overflow:hidden;"
+            + "background:linear-gradient(#ee4038 0 48%,#1c1a22 48% 52%,#f4f4f8 52%);box-shadow:0 1vh 4vh #0008;margin-bottom:5vh}"
+            + ".ball:after{content:'';position:absolute;left:50%;top:50%;width:5.6vh;height:5.6vh;margin:-2.8vh;border-radius:50%;"
+            + "background:#f4f4f8;border:1vh solid #1c1a22;box-sizing:border-box}"
+            + "h1{font-size:9vh;margin:0 0 5vh;letter-spacing:.3vh}"
+            + ".c{font-size:4.4vh;margin:1.2vh 0;color:#d8d4f4}.c b{color:#ffd24a;letter-spacing:.2vh}"
+            + ".l{margin-top:9vh;font-size:3vh;color:#8a86b4}</style>"
+            + "<div class=w><div class=ball></div><h1>PokeBonk VR</h1>"
+            + "<div class=c>Game by <b>CHARCHER</b></div><div class=c>VR port by <b>NICEGUY</b></div>"
+            + "<div class=l>Loading the game&hellip;</div></div>";
+    private static final long SPLASH_MS = 3500;
+
+    private static byte[] readAll(InputStream in) throws java.io.IOException {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        byte[] buffer = new byte[1 << 16];
+        int n;
+        while ((n = in.read(buffer)) > 0) {
+            out.write(buffer, 0, n);
+        }
+        return out.toByteArray();
+    }
+
+    private static boolean isSplash(String url) {
+        return url == null || url.startsWith("about:") || url.startsWith("data:");
+    }
+    @Override
+    protected void onCreate(Bundle saved) {
+        super.onCreate(saved);
+        instance = this;
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        try (InputStream in = getAssets().open("shim.js")) {
+            shim = new String(readAll(in), StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            Log.e(TAG, "no shim.js: " + e);
+        }
+        prefs = getSharedPreferences("settings", MODE_PRIVATE);
+        resIdx = clampIdx(prefs.getInt("res", 0), RES.length);
+        sharpIdx = clampIdx(prefs.getInt("sharp", 0), SHARP.length);
+        uiIdx = clampIdx(prefs.getInt("ui", 1), UI_CSS_HEIGHT.length);
+        themeIdx = clampIdx(prefs.getInt("theme", 0), THEMES.length);
+        glowIdx = clampIdx(prefs.getInt("glow", 2), GLOWS.length);
+        roomIdx = clampIdx(prefs.getInt("room", 0), Rooms.count() + 3);
+        roomLightIdx = clampIdx(prefs.getInt("roomlight", 1), ROOM_LIGHTS.length);
+        SW = RES[resIdx][0];
+        SH = RES[resIdx][1];
+        computeView();
+        nativeSetScreen(SW, SH);
+        nativeSetLook(GLOWS[glowIdx]);
+        buildWebView();
+        root = new FrameLayout(this);
+        root.addView(web, new FrameLayout.LayoutParams(VW, VH));
+        setContentView(root);
+        pushPanels();
+        nativeSetUi(keyboardOpen, pointerMode, settingsOpen);
+        nativeStart(this);
+        updateRoom();
+        web.loadDataWithBaseURL(null, SPLASH_HTML, "text/html", "utf-8", null);
+        new android.os.Handler(getMainLooper()).postDelayed(() -> {
+            if (instance == this && web != null) {
+                web.loadUrl(HOME);
+            }
+        }, SPLASH_MS);
+    }
+
+    // ---- rooms ---------------------------------------------------------------------------------------------------
+
+    /** The game asked for a picture of this zone (called on the UI thread). */
+    private void zoneSeen(String zone) {
+        if (zone.equals(autoZone) || Rooms.indexOf(zone) < 0) {
+            return;
+        }
+        if (SystemClock.uptimeMillis() - pageStartedAt < 8000) {
+            return;  // the sign-in screen's backdrop loads a few zones when the page opens: not the zone being played
+        }
+        autoZone = zone;
+        addDiag("room: the game is in zone " + zone + " (room setting " + roomName() + ")");
+        if (roomIdx == 0) {
+            updateRoom();
+        }
+    }
+
+    /**
+     * The page tells what the game's gamepad marker says: 1 = playing, 0 = a menu is showing, -1 = unknown (no gamepad in
+     * use, so a pointer user's play and menus look the same). Only a known, lasting menu changes the Auto room to the main menu.
+     */
+    private void playStateChanged(int state) {
+        boolean menu = state == 0;
+        addDiag("room: play state " + state + (menu ? " (menu)" : state == 1 ? " (playing)" : " (unknown)") + ", room setting " + roomName());
+        menuKnown = menu;
+        if (menu) {
+            menuSince = SystemClock.uptimeMillis();
+            web.postDelayed(this::updateRoom, MENU_DELAY_MS + 100);  // a short menu during play keeps the zone
+        }
+        if (roomIdx == 0) {
+            updateRoom();
+        }
+    }
+    private String roomName() {
+        return roomIdx == 0 ? "Auto" : roomIdx == 1 ? "Off" : roomIdx == 2 ? "Main menu" : Rooms.name(roomIdx - 3);
+    }
+
+    /** Shows the room the settings and the game ask for, loading its pictures first if they are new. */
+    private void updateRoom() {
+        final String want;  // "" = no room at all; "lobby" = the main-menu room
+        if (roomIdx == 1) {
+            want = "";
+        } else if (roomIdx == 2) {
+            want = "lobby";
+        } else if (roomIdx == 0) {
+            boolean inMenu = menuKnown && SystemClock.uptimeMillis() - menuSince >= MENU_DELAY_MS;
+            want = !inMenu && autoZone != null ? autoZone : "lobby";
+        } else {
+            want = Rooms.id(roomIdx - 3);
+        }
+        final float light = ROOM_LIGHTS[roomLightIdx];
+        final boolean lobby = "lobby".equals(want);
+        if (want.equals(shownRoom)) {
+            nativeSetRoomTheme(Rooms.colours(want), light, !want.isEmpty(), lobby);  // only the brightness may have changed
+            return;
+        }
+        shownRoom = want;
+        final int token = ++roomToken;
+        if (want.isEmpty()) {
+            nativeSetRoomTheme(Rooms.colours("lobby"), light, false, false);
+            return;
+        }
+        final String[] files = Rooms.files(want);
+        // the colours show at once (sky and plain floor); the pictures follow when they have been loaded
+        nativeSetRoomTheme(Rooms.colours(want), light, true, lobby);
+        for (int slot = 0; slot < 5; slot++) {
+            nativeSetRoom(slot, 0, 0, null);
+        }
+        nativeSetModels(null, null, null, 0);
+        final java.io.File dir = new java.io.File(getFilesDir(), "rooms");
+        dir.mkdirs();
+        roomLoader.execute(() -> {
+            Rooms.Pic[] pics = new Rooms.Pic[4];
+            for (int slot = 0; slot < 4; slot++) {
+                pics[slot] = Rooms.load(dir, files[slot]);
+            }
+            runOnUiThread(() -> {  // the floor and mountains first, so the room is there while the props load
+                if (token != roomToken) {
+                    return;  // another room was chosen while these were loading
+                }
+                for (int slot = 0; slot < 4; slot++) {
+                    nativeSetRoom(slot, pics[slot].w, pics[slot].h, pics[slot].pixels);
+                }
+            });
+            final Rooms.Atlas atlas = Rooms.buildAtlas(dir, want);
+            final Rooms.Models models = Rooms.buildModels(dir, want);
+            runOnUiThread(() -> {
+                if (token != roomToken) {
+                    return;
+                }
+                if (models != null) {
+                    nativeSetModels(models.verts, models.ranges, models.place, models.place.length / 3);
+                }
+                if (atlas != null) {
+                    nativeSetSprites(atlas.rects, atlas.frames, atlas.ranges, Rooms.Atlas.W, Rooms.Atlas.H);
+                    nativeSetRoom(4, Rooms.Atlas.W, Rooms.Atlas.H, atlas.pixels);
+                }
+                addDiag(String.format(Locale.ROOT, "room: %s ready, pictures ground=%dx%d path=%dx%d far=%dx%d near=%dx%d props=%s", want,
+                        pics[0].w, pics[0].h, pics[1].w, pics[1].h, pics[2].w, pics[2].h, pics[3].w, pics[3].h,
+                        atlas == null ? "none" : (atlas.ranges[1] + atlas.ranges[3] + atlas.ranges[5] + atlas.ranges[7] + atlas.ranges[9]) + " sprites (trees "
+                                + atlas.ranges[1] + ", small " + atlas.ranges[3] + ", landmarks " + atlas.ranges[5] + ", items " + atlas.ranges[7]
+                                + ", pokemon " + atlas.ranges[9] + ")") + ", landmarks=" + (models == null ? "none" : models.names + " (" + models.verts.length / 9 + " corners)"));
+            });
+        });
+    }
+    private void buildWebView() {
+        web = new WebView(this) {
+            @Override
+            public boolean onCheckIsTextEditor() {
+                return false;  // typing comes from the VR keyboard as key events; no system keyboard window
+            }
+        };
+        WebSettings s = web.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setDomStorageEnabled(true);
+        s.setMediaPlaybackRequiresUserGesture(false);
+        s.setUseWideViewPort(true);
+        s.setLoadWithOverviewMode(true);
+        s.setSupportZoom(false);
+        s.setBuiltInZoomControls(false);
+        s.setSupportMultipleWindows(false);
+        s.setJavaScriptCanOpenWindowsAutomatically(true);
+        // The browser keeps its real identity: claiming to be a desktop PC while being an Android WebView is what the
+        // "I am human" check rejects. The game gets its desktop layout from the shim and from ?touch=0 instead.
+        Log.i(TAG, "user agent: " + s.getUserAgentString());
+        CookieManager cookies = CookieManager.getInstance();
+        cookies.setAcceptCookie(true);
+        cookies.setAcceptThirdPartyCookies(web, true);
+        web.setFocusable(true);
+        web.setFocusableInTouchMode(true);
+        web.setBackgroundColor(0xFF000000);
+        web.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                boolean ok = allowed(r.getUrl());
+                if (!ok) {
+                    Log.i(TAG, "blocked: " + r.getUrl());
+                }
+                return !ok;
+            }
+
+            @Override
+            public void onLoadResource(WebView v, String url) {
+                // which zone the game is in shows in which zone's pictures it asks for
+                if (url != null && (url.contains("/assets/env/") || url.contains("/assets/daycare/"))) {
+                    Matcher m = ZONE_URL.matcher(url);
+                    if (m.find()) {
+                        zoneSeen(m.group(1) != null ? m.group(1) : "daycare");
+                    }
+                }
+            }
+
+            @Override
+            public void onPageStarted(WebView v, String url, Bitmap icon) {
+                if (isSplash(url)) {
+                    return;
+                }
+                padSent = false;
+                pageStartedAt = SystemClock.uptimeMillis();
+                v.evaluateJavascript(pageConfig() + shim, null);
+            }
+
+            @Override
+            public void onPageFinished(WebView v, String url) {
+                if (isSplash(url)) {
+                    return;
+                }
+                padSent = false;
+                v.evaluateJavascript(pageConfig() + shim, null);
+                // if the page started before the script was in (so it chose its light look), switch an automatic theme to dark
+                if (themeIdx == 0) {
+                    v.evaluateJavascript("try{var h=document.documentElement;if(h&&h.dataset.themePref==='auto'&&h.dataset.theme==='light')"
+                            + "{h.dataset.theme='dark';var m=document.querySelector('meta[name=color-scheme]');if(m)m.setAttribute('content','dark');}}catch(e){}", null);
+                }
+                Log.i(TAG, "page loaded: " + url);
+            }
+        });
+        web.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onConsoleMessage(ConsoleMessage m) {
+                String text = m.message() == null ? "" : m.message();
+                if (text.startsWith("QVRPLAY ")) {
+                    try { playStateChanged(Integer.parseInt(text.substring(8).trim())); } catch (NumberFormatException ignored) { }
+                    return true;
+                }
+                if (text.startsWith("QVR ")) {
+                    addDiag("page " + text.substring(4));
+                    return true;
+                }
+                if (m.messageLevel() == ConsoleMessage.MessageLevel.ERROR
+                        || text.toLowerCase(Locale.ROOT).contains("turnstile") || text.toLowerCase(Locale.ROOT).contains("cloudflare")) {
+                    Log.w(TAG, "page error: " + m.message() + " (" + m.sourceId() + ":" + m.lineNumber() + ")");
+                }
+                return true;
+            }
+
+            @Override
+            public void onPermissionRequest(PermissionRequest request) {
+                request.deny();
+            }
+        });
+    }
+
+    /** The phone browser string, turned into a desktop one so the game shows its desktop layout. */
+    private static String desktopAgent(String phone) {
+        Matcher m = Pattern.compile("Chrome/([0-9.]+)").matcher(phone == null ? "" : phone);
+        String version = m.find() ? m.group(1) : "120.0.0.0";
+        return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + version
+                + " Safari/537.36";
+    }
+
+    /** PokeBonk's own sites, plus the few related pages its links and sign-in use. */
+    private static boolean allowed(Uri u) {
+        String scheme = u.getScheme();
+        if (scheme == null) {
+            return false;
+        }
+        if (scheme.equals("about")) {
+            return true;
+        }
+        if (!scheme.equals("https") && !scheme.equals("http")) {
+            return false;
+        }
+        String host = u.getHost() == null ? "" : u.getHost().toLowerCase(Locale.ROOT);
+        String[] sites = {"pokebonk.com", "pokebonk.gg", "discord.com", "ko-fi.com", "x.com", "github.com",
+                "challenges.cloudflare.com"};
+        for (String site : sites) {
+            if (host.equals(site) || host.endsWith("." + site)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // ---- called from the native VR thread ----------------------------------------------------------------------
+
+    /** Native has an OpenGL texture for the screen: wrap it in a SurfaceTexture the WebView can draw into. */
+    static SurfaceTexture createScreen(int texture, int w, int h) {
+        SurfaceTexture st = new SurfaceTexture(texture);
+        st.setDefaultBufferSize(w, h);
+        final VrActivity a = instance;
+        if (a != null) {
+            a.runOnUiThread(() -> a.startScreen(st));
+        }
+        return st;
+    }
+
+    static void onInput(float[] s) {
+        final VrActivity a = instance;
+        if (a == null) {
+            return;
+        }
+        a.latest = s.clone();
+        final int poke = (int) s[26];
+        if (poke >= 0) {
+            a.runOnUiThread(() -> a.poke(poke));
+        }
+    }
+
+    static void onExit() {
+        final VrActivity a = instance;
+        if (a != null) {
+            a.runOnUiThread(a::finish);
+        }
+    }
+
+    // ---- UI thread ----------------------------------------------------------------------------------------------
+
+    private void startScreen(SurfaceTexture st) {
+        screenTex = st;
+        surface = new Surface(st);
+        running = true;
+        statsAt = SystemClock.uptimeMillis();
+        Choreographer.getInstance().postFrameCallback(new Choreographer.FrameCallback() {
+            @Override
+            public void doFrame(long nanos) {
+                if (!running) {
+                    return;
+                }
+                tick();
+                Choreographer.getInstance().postFrameCallback(this);
+            }
+        });
+        Log.i(TAG, "screen started");
+    }
+
+    private long lastDraw;
+
+    private void tick() {
+        long now = SystemClock.uptimeMillis();
+        if (now - lastDraw >= 14) {  // about 60 pictures a second is plenty for the page
+            lastDraw = now;
+            try {
+                Canvas c = surface.lockHardwareCanvas();
+                try {
+                    if (VW != SW || VH != SH) {  // the browser renders smaller than the picture: stretch it up
+                        c.scale((float) SW / VW, (float) SH / VH);
+                    }
+                    web.draw(c);
+                } finally {
+                    surface.unlockCanvasAndPost(c);
+                }
+                drawn++;
+            } catch (RuntimeException e) {
+                Log.w(TAG, "draw failed: " + e);
+            }
+        }
+        float[] s = latest;
+        if (s != null) {
+            handleInput(s);
+        }
+        if (now - statsAt >= 5000) {
+            Log.i(TAG, String.format(Locale.ROOT, "web pictures per second: %.1f, pointer mode %b, keyboard %b",
+                    drawn * 1000f / (now - statsAt), pointerMode, keyboardOpen));
+            StringBuilder held = new StringBuilder();
+            if (s != null) {
+                for (int i = 0; i < 17; i++) {
+                    if (s[i] > 0.5f) {
+                        held.append(i).append(' ');
+                    }
+                }
+            }
+            addDiag(String.format(Locale.ROOT, "app: pointerMode=%b keyboard=%b pictures/s=%.1f controllerHeld=[%s] stick=%.2f,%.2f trig=%.2f"
+                            + " rightStickY=%.2f picture=%dx%d browser=%dx%d scrollSteps=%d sentAsWheel=%d room=%s autoZone=%s",
+                    pointerMode, keyboardOpen, drawn * 1000f / (now - statsAt), held.toString().trim(),
+                    s == null ? 0f : s[17], s == null ? 0f : s[18], s == null ? 0f : s[24],
+                    s == null ? 0f : s[25], SW, SH, VW, VH, scrollSent, scrollWheel, shownRoom, autoZone));
+            scrollSent = 0;
+            scrollWheel = 0;
+            drawn = 0;
+            statsAt = now;
+        }
+    }
+
+    private void handleInput(float[] s) {
+        // both thumbsticks clicked: switch between game mode and pointer mode without looking for the wrist panel
+        boolean both = s[10] > 0.5f && s[11] > 0.5f;
+        if (both && !bothClicksDown) {
+            setPointerMode(!pointerMode);
+        }
+        bothClicksDown = both;
+
+        if (pointerMode) {
+            sendPad(null);
+            handlePointer(s);
+        } else {
+            releaseMouse();
+            trigDown = false;
+            if (hoverKey != -1) {
+                hoverKey = -1;
+                redrawKeyboard();
+            }
+            sendPad(s);
+        }
+    }
+
+    // ---- gamepad ------------------------------------------------------------------------------------------------
+
+    private void sendPad(float[] s) {
+        StringBuilder js = new StringBuilder("window.__qpad&&__qpad([");
+        for (int i = 0; i < 17; i++) {
+            js.append(i == 0 ? "" : ",").append(String.format(Locale.ROOT, "%.2f", s == null ? 0f : s[i]));
+        }
+        js.append("],[");
+        for (int i = 0; i < 4; i++) {
+            js.append(i == 0 ? "" : ",").append(String.format(Locale.ROOT, "%.2f", s == null ? 0f : s[17 + i]));
+        }
+        js.append("])");
+        String text = js.toString();
+        if (!padSent || !text.equals(lastPadJs)) {
+            web.evaluateJavascript(text, null);
+            lastPadJs = text;
+            padSent = true;
+        }
+    }
+
+    // ---- pointer, mouse and keyboard ------------------------------------------------------------------------------
+
+    private void handlePointer(float[] s) {
+        int panel = (int) s[21];
+        float u = s[22], v = s[23];
+        // the right trigger or the A button clicks
+        boolean trig = s[24] > (trigDown ? 0.35f : 0.6f) || s[0] > 0.5f;
+        boolean edgeDown = trig && !trigDown;
+        trigDown = trig;
+
+        if (panel == 2) {  // keyboard
+            releaseMouse();
+            int k = panels.keyAt(u, v);
+            if (k != hoverKey) {
+                hoverKey = k;
+                redrawKeyboard();
+            }
+            if (edgeDown && k >= 0) {
+                pressKey(panels.keys[k]);
+            }
+            return;
+        }
+        if (hoverKey != -1) {
+            hoverKey = -1;
+            redrawKeyboard();
+        }
+        if (panel == 3) {  // the settings panel
+            releaseMouse();
+            int code = panels.settingAt(u, v);
+            if (code != hoverSet) {
+                hoverSet = code;
+                redrawSettings();
+            }
+            if (edgeDown && code >= 0) {
+                changeSetting(code);
+            }
+            return;
+        }
+        if (hoverSet != -1) {
+            hoverSet = -1;
+            redrawSettings();
+        }
+        if (panel == 1) {  // the screen
+            float x = u * VW, y = v * VH;
+            if (edgeDown) {
+                web.requestFocus();
+                mouseMove(x, y, false);  // let the page see the pointer arrive before the press
+                mouse(true, x, y);
+            } else if (mouseDown && !trig) {
+                // keep a quick tap down for a moment so the page sees a real press, and let go where it was pressed
+                if (SystemClock.uptimeMillis() - downTime >= 90) {
+                    mouse(false, pressX, pressY);
+                }
+            } else if (mouseDown) {
+                // hold still while pressed (a shaky hand must not turn a click into a scroll) until a deliberate drag
+                if (!dragging && Math.hypot(x - pressX, y - pressY) > 45) {
+                    dragging = true;
+                }
+                if (dragging) {
+                    mouseMove(x, y, true);
+                }
+            } else {
+                mouseMove(x, y, false);
+            }
+            float scroll = s[25];
+            if (Math.abs(scroll) > 0.2f) {
+                scroll(x, y, u, v, scroll);
+            }
+        } else if (mouseDown && !trig) {
+            mouse(false, pressX, pressY);
+        }
+    }
+
+    private void releaseMouse() {
+        if (mouseDown) {
+            mouse(false, pressX, pressY);
+        }
+    }
+
+    /** A hover or wheel event from a mouse (touch has no hover, so those stay mouse events). */
+    private MotionEvent mouseEvent(int action, float x, float y, int buttons, float wheel) {
+        MotionEvent.PointerProperties[] props = {new MotionEvent.PointerProperties()};
+        props[0].id = 0;
+        props[0].toolType = MotionEvent.TOOL_TYPE_MOUSE;
+        MotionEvent.PointerCoords[] coords = {new MotionEvent.PointerCoords()};
+        coords[0].x = x;
+        coords[0].y = y;
+        coords[0].pressure = buttons != 0 ? 1f : 0f;
+        coords[0].size = 1f;
+        if (wheel != 0) {
+            coords[0].setAxisValue(MotionEvent.AXIS_VSCROLL, wheel);
+        }
+        long now = SystemClock.uptimeMillis();
+        return MotionEvent.obtain(now, now, action, 1, props, coords, 0, buttons, 1f, 1f, 0, 0,
+                InputDevice.SOURCE_MOUSE, 0);
+    }
+
+    /** A finger on the screen: presses and drags are sent as taps, which pages (and Cloudflare's check) accept most readily. */
+    private MotionEvent touchEvent(int action, float x, float y) {
+        MotionEvent.PointerProperties[] props = {new MotionEvent.PointerProperties()};
+        props[0].id = 0;
+        props[0].toolType = MotionEvent.TOOL_TYPE_FINGER;
+        MotionEvent.PointerCoords[] coords = {new MotionEvent.PointerCoords()};
+        coords[0].x = x;
+        coords[0].y = y;
+        coords[0].pressure = action == MotionEvent.ACTION_UP ? 0f : 1f;
+        coords[0].size = 0.1f;
+        return MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), action, 1, props, coords, 0, 0, 1f, 1f, 0, 0,
+                InputDevice.SOURCE_TOUCHSCREEN, 0);
+    }
+
+    private void mouse(boolean down, float x, float y) {
+        lastX = x;
+        lastY = y;
+        if (down) {
+            downTime = SystemClock.uptimeMillis();
+            pressX = x;
+            pressY = y;
+            dragging = false;
+            MotionEvent e = touchEvent(MotionEvent.ACTION_DOWN, x, y);
+            web.dispatchTouchEvent(e);
+            e.recycle();
+            mouseDown = true;
+        } else if (mouseDown) {
+            MotionEvent e = touchEvent(MotionEvent.ACTION_UP, x, y);
+            web.dispatchTouchEvent(e);
+            e.recycle();
+            mouseDown = false;
+            dragging = false;
+            downTime = 0;
+        }
+    }
+
+    private void mouseMove(float x, float y, boolean held) {
+        if (Math.abs(x - lastX) < 0.5f && Math.abs(y - lastY) < 0.5f) {
+            return;
+        }
+        lastX = x;
+        lastY = y;
+        if (held) {
+            MotionEvent e = touchEvent(MotionEvent.ACTION_MOVE, x, y);
+            web.dispatchTouchEvent(e);
+            e.recycle();
+        } else {
+            MotionEvent e = mouseEvent(MotionEvent.ACTION_HOVER_MOVE, x, y, 0, 0);
+            web.dispatchGenericMotionEvent(e);
+            e.recycle();
+        }
+    }
+
+    /**
+     * Right stick scrolls what is under the pointer. The page scrolls the list or panel itself (see __qscroll in the script),
+     * which is smooth and reliable; if there is nothing scrollable there (for example the game's own view) the stick is sent
+     * as a mouse wheel as before.
+     */
+    private void scroll(float x, float y, float u, float v, float amount) {
+        float sign = amount < 0 ? -1f : 1f;
+        float pixels = -sign * (float) Math.pow(Math.abs(amount), 1.5) * 22f;  // CSS pixels this frame; stick up = content down
+        final float fx = x, fy = y, fa = amount;
+        scrollSent++;
+        web.evaluateJavascript(String.format(Locale.ROOT, "window.__qscroll?__qscroll(%.4f,%.4f,%.1f):false", u, v, pixels), value -> {
+            if (!"true".equals(value)) {
+                MotionEvent e = mouseEvent(MotionEvent.ACTION_SCROLL, fx, fy, 0, fa * 0.35f);
+                web.dispatchGenericMotionEvent(e);
+                e.recycle();
+                scrollWheel++;
+            }
+        });
+    }
+
+    private int scrollSent, scrollWheel;  // for the status report
+
+    private void pressKey(Panels.Key k) {
+        if (k.kind == Panels.SHIFT) {
+            shift = !shift;
+            redrawKeyboard();
+            return;
+        }
+        if (k.kind == Panels.CLOSE) {
+            setKeyboard(false);
+            return;
+        }
+        if (k.kind == Panels.SYMBOLS || k.kind == Panels.LETTERS) {
+            panels.setPage(k.kind == Panels.SYMBOLS);
+            hoverKey = -1;  // key numbers belong to the page that was showing
+            shift = false;
+            redrawKeyboard();
+            return;
+        }
+        int meta = shift || k.forceShift ? KeyEvent.META_SHIFT_ON | KeyEvent.META_SHIFT_LEFT_ON : 0;
+        long now = SystemClock.uptimeMillis();
+        web.requestFocus();
+        web.dispatchKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, k.code, 0, meta, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0,
+                InputDevice.SOURCE_KEYBOARD));
+        web.dispatchKeyEvent(new KeyEvent(now, now + 30, KeyEvent.ACTION_UP, k.code, 0, meta, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0,
+                InputDevice.SOURCE_KEYBOARD));
+        if (shift) {
+            shift = false;
+            redrawKeyboard();
+        }
+    }
+
+    /**
+     * A wrist button was touched with the right controller: 0 keyboard, 1 pointer/game mode, 2 settings, 3 home,
+     * 4 recenter (native does that), 5 reload.
+     */
+    private void poke(int index) {
+        switch (index) {
+            case 0:
+                setKeyboard(!keyboardOpen);
+                break;
+            case 1:
+                setPointerMode(!pointerMode);
+                break;
+            case 2:
+                setSettings(!settingsOpen);
+                break;
+            case 3:
+                web.loadUrl(HOME);
+                break;
+            case 5:
+                web.reload();
+                break;
+            default:
+                break;
+        }
+    }
+
+    private void setKeyboard(boolean on) {
+        keyboardOpen = on;
+        if (on) {
+            pointerMode = true;
+        }
+        hoverKey = -1;
+        shift = false;
+        panels.setPage(false);  // always opens on the letters
+        pushPanels();
+        nativeSetUi(keyboardOpen, pointerMode, settingsOpen);
+    }
+
+    private void setPointerMode(boolean on) {
+        pointerMode = on;
+        if (!on) {
+            keyboardOpen = false;
+            settingsOpen = false;
+            releaseMouse();
+        }
+        pushPanels();
+        nativeSetUi(keyboardOpen, pointerMode, settingsOpen);
+    }
+
+    private void setSettings(boolean on) {
+        settingsOpen = on;
+        if (on) {
+            pointerMode = true;  // the panel is worked with the pointer
+        }
+        hoverSet = -1;
+        pushPanels();
+        nativeSetUi(keyboardOpen, pointerMode, settingsOpen);
+    }
+
+    private void redrawKeyboard() {
+        nativeSetPanel(0, Panels.KB_W, Panels.KB_H, panels.drawKeyboard(hoverKey, shift));
+    }
+
+    private void redrawSettings() {
+        nativeSetPanel(2, Panels.SET_W, Panels.SET_H, panels.drawSettings(settingValues(), hoverSet));
+    }
+
+    private void pushPanels() {
+        redrawKeyboard();
+        redrawSettings();
+        nativeSetPanel(1, Panels.WR_W, Panels.WR_H, panels.drawWrist(keyboardOpen, pointerMode, settingsOpen));
+    }
+
+    // ---- settings ------------------------------------------------------------------------------------------------
+
+    private static int clampIdx(int i, int n) {
+        return Math.max(0, Math.min(n - 1, i));
+    }
+
+    private static int wrapIdx(int i, int n) {
+        return ((i % n) + n) % n;
+    }
+
+    private AudioManager audio() {
+        return (AudioManager) getSystemService(AUDIO_SERVICE);
+    }
+
+    private int volumePercent() {
+        AudioManager am = audio();
+        int max = Math.max(1, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
+        return Math.round(am.getStreamVolume(AudioManager.STREAM_MUSIC) * 100f / max);
+    }
+
+    private String[] settingValues() {
+        return new String[] {RES_NAMES[resIdx], SHARP_NAMES[sharpIdx], UI_NAMES[uiIdx], THEME_NAMES[themeIdx],
+                volumePercent() + "%", GLOW_NAMES[glowIdx], roomName(), ROOM_LIGHT_NAMES[roomLightIdx]};
+    }
+
+    /** The values the page needs at the start: its layout width in CSS pixels, its pixel ratio and the theme. */
+    private String pageConfig() {
+        return "window.__qvrCfg=" + pageSize() + ";";
+    }
+
+    /** How big the browser itself renders: the picture's size times the sharpness (Auto limits it to about 1.8 million pixels). */
+    private void computeView() {
+        float scale = SHARP[sharpIdx];
+        if (sharpIdx == 0) {  // Auto
+            float pixels = (float) SW * SH;
+            scale = pixels > AUTO_PIXELS ? (float) Math.sqrt(AUTO_PIXELS / pixels) : 1f;
+        }
+        VW = Math.max(640, Math.round(SW * scale));
+        VH = Math.max(360, Math.round(SH * scale));
+    }
+
+    /**
+     * {cssW, dpr, theme} as a JavaScript object. The page is UI_CSS_HEIGHT tall and as wide as the picture's shape says; the
+     * browser shows it VH pixels tall, so one CSS pixel is VH / UI_CSS_HEIGHT pixels.
+     */
+    private String pageSize() {
+        float cssH = UI_CSS_HEIGHT[uiIdx];
+        int cssW = Math.round(cssH * SW / SH);
+        float dpr = VH / cssH;
+        return String.format(Locale.ROOT, "{cssW:%d,dpr:%.4f,theme:'%s'}", cssW, dpr, THEMES[themeIdx]);
+    }
+
+    private void applyPageSize() {
+        String size = pageSize();
+        web.evaluateJavascript("window.__qvrSet&&__qvrSet(" + size.replace(",theme:'" + THEMES[themeIdx] + "'", "") + ")", null);
+    }
+
+    /** A new picture size: resize the WebView and its SurfaceTexture, tell the VR side, and re-lay-out the page. */
+    private void applyScreen() {
+        SW = RES[resIdx][0];
+        SH = RES[resIdx][1];
+        computeView();
+        web.setLayoutParams(new FrameLayout.LayoutParams(VW, VH));
+        web.measure(android.view.View.MeasureSpec.makeMeasureSpec(VW, android.view.View.MeasureSpec.EXACTLY),
+                android.view.View.MeasureSpec.makeMeasureSpec(VH, android.view.View.MeasureSpec.EXACTLY));
+        web.layout(0, 0, VW, VH);
+        if (screenTex != null) {
+            screenTex.setDefaultBufferSize(SW, SH);
+        }
+        nativeSetScreen(SW, SH);
+        applyPageSize();
+    }
+
+    /** A settings arrow or button was clicked: code is row * 2 (left) or row * 2 + 1 (right), or reload/close. */
+    private void changeSetting(int code) {
+        if (code == Panels.SET_RELOAD) {
+            web.reload();
+            return;
+        }
+        if (code == Panels.SET_CLOSE) {
+            setSettings(false);
+            return;
+        }
+        int row = code / 2, dir = code % 2 == 0 ? -1 : 1;
+        SharedPreferences.Editor save = prefs.edit();
+        switch (row) {
+            case 0:
+                resIdx = wrapIdx(resIdx + dir, RES.length);
+                save.putInt("res", resIdx);
+                applyScreen();
+                break;
+            case 1:
+                sharpIdx = wrapIdx(sharpIdx + dir, SHARP.length);
+                save.putInt("sharp", sharpIdx);
+                applyScreen();
+                break;
+            case 2:
+                uiIdx = wrapIdx(uiIdx + dir, UI_CSS_HEIGHT.length);
+                save.putInt("ui", uiIdx);
+                applyScreen();
+                break;
+            case 3:
+                themeIdx = wrapIdx(themeIdx + dir, THEMES.length);
+                save.putInt("theme", themeIdx);
+                web.evaluateJavascript("window.__qvrSet&&__qvrSet({theme:'" + THEMES[themeIdx] + "'})", null);
+                break;
+            case 4: {
+                AudioManager am = audio();
+                int max = Math.max(1, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
+                int step = Math.max(1, Math.round(max / 10f));
+                int now = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, Math.max(0, Math.min(max, now + dir * step)), 0);
+                break;
+            }
+            case 5:
+                glowIdx = wrapIdx(glowIdx + dir, GLOWS.length);
+                save.putInt("glow", glowIdx);
+                nativeSetLook(GLOWS[glowIdx]);
+                break;
+            case 6:
+                roomIdx = wrapIdx(roomIdx + dir, Rooms.count() + 3);
+                save.putInt("room", roomIdx);
+                updateRoom();
+                break;
+            default:
+                roomLightIdx = wrapIdx(roomLightIdx + dir, ROOM_LIGHTS.length);
+                save.putInt("roomlight", roomLightIdx);
+                updateRoom();
+                break;
+        }
+        save.apply();
+        redrawSettings();
+    }
+
+    // ---- lifecycle ----------------------------------------------------------------------------------------------
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        CookieManager.getInstance().flush();
+        web.onPause();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        web.onResume();
+    }
+
+    @Override
+    protected void onDestroy() {
+        running = false;
+        CookieManager.getInstance().flush();
+        nativeStop();
+        super.onDestroy();
+        Process.killProcess(Process.myPid());
+    }
+}
