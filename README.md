@@ -49,6 +49,12 @@ with the standard Android debug key, which is fine for trying it out.
 | `src/native/xr.c` | OpenXR + OpenGL ES renderer: curved screen, room, props, hands |
 | `vendor/openxr/` | Khronos OpenXR loader (Apache-2.0) |
 
+## License
+
+The VR port's code is released under the [MIT License](LICENSE), Copyright (c) 2026 NICEGUY. This covers only the code in
+this repository. It does not cover PokeBonk (CHARCHER) or anything from Pokémon (Nintendo, Creatures, Game Freak). The
+OpenXR loader in `vendor/` is Apache-2.0 and keeps its own license.
+
 ## Credits and notes
 
 PokeBonk is by CHARCHER. Pokémon and the Poké Ball design belong to Nintendo, Creatures and Game Freak; this project is an
