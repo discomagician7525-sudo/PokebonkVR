@@ -1,4 +1,4 @@
-# Development notes
+﻿# Development notes
 
 How PokeBonk VR works, what was tried along the way, and what to know before changing it. Written for anyone picking the
 project up (including CHARCHER). Tested on a Meta Quest 3S; the other supported headsets are untested.
@@ -44,11 +44,11 @@ app's private files. Nothing from the game is in this repository or in the APK. 
 - one full-screen shader pass per eye draws a sky, two rings of mountain panorama (`pano_far`, `pano_near`), and a tiled
   floor with a path leading to the screen. It is lit by the screen's average colours (left, middle, right) from a 32x18
   blurred copy of the picture and fogged into the horizon;
-- 100 billboard sprites (trees, bushes, items, animated Pokémon) from one combined atlas, placed procedurally in the vertex
+- 100 billboard sprites (trees, bushes, items, animated PokÃ©mon) from one combined atlas, placed procedurally in the vertex
   shader and kept off the path;
 - 1 to 3 landmark buildings per room (Bill's PC and the dojo in the main-menu room), loaded from the game's `.glb` models by
   `Glb.java` and drawn as flat-shaded, texture-coloured triangles;
-- Poké Ball (left) and Great Ball (right) hands.
+- PokÃ© Ball (left) and Great Ball (right) hands.
 
 **Which room.** The `WebViewClient.onLoadResource` hook notices which zone's art the game requests (`/assets/env/<zone>/`)
 and Auto follows the last one, ignoring requests in the first 8 s after a page start (the sign-in backdrop loads several
@@ -72,7 +72,7 @@ browsing the zone pickers, which is intended.
 | 1.1 | Props, main-menu room, ball hands. |
 | 1.2 | Auto room fix (the pad class is absent in pointer mode, so "playing" cannot be inferred from it). |
 | 1.3 | Real landmark models per room. |
-| **Release 1.0** | Clean public build: launches straight into VR, credits splash, Poké Ball icon, no test tooling. |
+| **Release 1.0** | Clean public build: launches straight into VR, credits splash, PokÃ© Ball icon, no test tooling. |
 
 ## Known gaps and ideas
 
@@ -86,3 +86,4 @@ browsing the zone pickers, which is intended.
 
 See `README.md`. `build-release.cmd` is the whole build (javac, d8, NDK clang, aapt2, apksigner). Bump `versionCode` and
 `versionName` in `src/android/AndroidManifest.xml`, and the APK file name in the script, for each release.
+

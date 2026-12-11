@@ -29,22 +29,27 @@
 #define SCREEN_MAX_H 1620
 #define KB_W 1000
 #define KB_H 360
-#define WR_W 600
-#define WR_H 400
+#define WR_W 600     // the menu panel (it used to be on the wrist; it now floats on the right)
+#define WR_H 660
 #define SET_W 720
-#define SET_H 920
+#define SET_H 990
 
 // where things are, in metres
 #define SCR_RADIUS 3.0f      // the screen is a slice of a cylinder around the viewer, so this is also its distance
 #define SCR_HEIGHT 2.025f    // the screen is always this tall; wider pictures make it wider (and more curved)
 #define KB_WIDTH 0.70f
-#define WR_SIZE_W 0.18f
-#define WR_SIZE_H 0.12f
+#define WR_SIZE_W 0.55f      // the menu panel
+#define WR_SIZE_H (WR_SIZE_W * WR_H / WR_W)
 #define SET_WIDTH 0.85f
+// the two things on the player's right: reach a hand into one to use it (nothing to press)
+#define ZONE_R 0.12f
 
 static volatile int g_sw = 1600, g_sh = 900;  // the picture's size in pixels (set from Java)
 static volatile int g_geom_dirty = 1;         // the glow sheet must be rebuilt for a new shape
 static volatile float g_glow_gain = 1.0f;
+static volatile float g_bright = 1.0f, g_contrast = 1.0f;  // the screen's brightness and contrast (set from Java)
+static volatile int g_hands_over;                          // 1: hands and laser are drawn over the screen too
+static volatile int g_recenter_req;
 static float g_scr_w = 3.6f, g_scr_angle = 1.2f;  // the screen's width in metres and the angle it covers
 #define SCR_WIDTH g_scr_w
 #define SCR_ANGLE g_scr_angle
@@ -244,6 +249,19 @@ JNIEXPORT void JNICALL Java_local_pokebonkvr_VrActivity_nativeSetScreen(JNIEnv *
     g_geom_dirty = 1;
 }
 
+/** The screen's brightness and contrast (1 is as the game draws it), and whether hands show over the screen. */
+JNIEXPORT void JNICALL Java_local_pokebonkvr_VrActivity_nativeSetDisplay(JNIEnv *env, jclass cls, jfloat bright, jfloat contrast,
+                                                                           jboolean handsOver) {
+    g_bright = bright < 0.2f ? 0.2f : bright > 2.0f ? 2.0f : bright;
+    g_contrast = contrast < 0.3f ? 0.3f : contrast > 2.0f ? 2.0f : contrast;
+    g_hands_over = handsOver ? 1 : 0;
+}
+
+/** Puts the screen, menu and stations in front of the player again. */
+JNIEXPORT void JNICALL Java_local_pokebonkvr_VrActivity_nativeRecenter(JNIEnv *env, jclass cls) {
+    g_recenter_req = 1;
+}
+
 /** How bright the glow around the screen is (0 turns it off). */
 JNIEXPORT void JNICALL Java_local_pokebonkvr_VrActivity_nativeSetLook(JNIEnv *env, jclass cls, jfloat glow) {
     g_glow_gain = glow;
@@ -431,13 +449,16 @@ static const char *BLIT_FS =
     "#extension GL_OES_EGL_image_external_essl3 : require\n"
     "precision highp float;\n"
     "uniform samplerExternalOES uTex; uniform mat4 uST; uniform vec4 uCursor; uniform float uSrgb; uniform float uAspect;\n"
+    "uniform vec2 uBC;\n"  // brightness, contrast
     "in vec2 vUv; out vec4 o;\n"
     "void main() {\n"
     "  vec3 c = texture(uTex, (uST * vec4(vUv, 0.0, 1.0)).xy).rgb;\n"
+    "  c = clamp(((c - 0.5) * uBC.y + 0.5) * uBC.x, 0.0, 1.0);\n"
     "  if (uCursor.w > 0.5) {\n"
     "    float r = length((vUv - uCursor.xy) * vec2(uAspect, 1.0));\n"
-    "    if (r < uCursor.z) c = vec3(0.0);\n"
-    "    if (r < uCursor.z * 0.6) c = vec3(1.0);\n"
+    "    if (r < uCursor.z) c = vec3(1.0);\n"
+    "    if (r < uCursor.z * 0.72) c = vec3(0.95, 0.10, 0.12);\n"
+    "    if (r < uCursor.z * 0.3) c = vec3(1.0);\n"
     "  }\n"
     "  if (uSrgb > 0.5) c = pow(c, vec3(2.2));\n"
     "  o = vec4(c, 1.0);\n"
@@ -678,10 +699,14 @@ static const char *BALL_VS =
 static const char *BALL_FS =
     "#version 300 es\n"
     "precision highp float;\n"
-    "uniform float uKind; uniform float uSrgb; uniform float uAmb;\n"
+    "uniform float uKind; uniform float uSrgb; uniform float uAmb; uniform vec3 uTint; uniform float uAlpha;\n"
     "in vec3 vL; in vec3 vN; out vec4 o;\n"
     "void main() {\n"
     "  vec3 n = normalize(vL);\n"
+    "  if (uKind > 1.5) {\n"  // the faint bubble that shows where a station's zone is
+    "    vec3 t = uTint; if (uSrgb > 0.5) t = pow(t, vec3(2.2));\n"
+    "    o = vec4(t, uAlpha); return;\n"
+    "  }\n"
     "  vec3 top = uKind < 0.5 ? vec3(0.90, 0.10, 0.12) : vec3(0.10, 0.36, 0.88);\n"
     "  vec3 col = n.y > 0.0 ? top : vec3(0.96);\n"
     "  if (uKind > 0.5 && n.y > 0.05) {\n"
@@ -701,6 +726,35 @@ static const char *BALL_FS =
     "  if (uSrgb > 0.5) col = pow(col, vec3(2.2));\n"
     "  o = vec4(col, 1.0);\n"
     "}\n";
+// the Touch controller drawn for the hands: a plain mesh with a Poke Ball painted on its top plate
+static const char *CTRL_VS =
+    "#version 300 es\n"
+    "layout(location=0) in vec3 aPos; layout(location=1) in vec3 aNrm; layout(location=2) in vec3 aCol; layout(location=3) in vec2 aUv;\n"
+    "uniform mat4 uMVP; uniform mat3 uRot; out vec3 vN; out vec3 vCol; out vec2 vUv;\n"
+    "void main() { vN = uRot * aNrm; vCol = aCol; vUv = aUv; gl_Position = uMVP * vec4(aPos, 1.0); }\n";
+static const char *CTRL_FS =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "uniform float uSrgb; uniform float uAmb;\n"
+    "in vec3 vN; in vec3 vCol; in vec2 vUv; out vec4 o;\n"
+    "void main() {\n"
+    "  vec3 col = vCol;\n"
+    "  float r = length(vUv);\n"
+    "  if (abs(vUv.x) < 2.0) {\n"  // the painted top plate: red above, white below, black belt, centre button
+    "    col = vUv.y > 0.0 ? vec3(0.90, 0.10, 0.12) : vec3(0.96);\n"
+    "    col = mix(col, vec3(0.04), smoothstep(0.11, 0.08, abs(vUv.y)));\n"
+    "    col = mix(col, vec3(0.04), smoothstep(0.42, 0.39, r));\n"
+    "    col = mix(col, vec3(0.98), smoothstep(0.28, 0.25, r));\n"
+    "    col = mix(col, vec3(0.04), smoothstep(0.90, 0.94, r));\n"
+    "  }\n"
+    "  vec3 W = normalize(vN);\n"
+    "  float lam = 0.42 + 0.58 * max(dot(W, normalize(vec3(0.3, 0.9, 0.4))), 0.0);\n"
+    "  col *= lam * (0.8 + 0.4 * uAmb);\n"
+    "  col += vec3(0.20) * pow(max(dot(W, normalize(vec3(0.35, 0.85, 0.5))), 0.0), 24.0);\n"
+    "  if (uSrgb > 0.5) col = pow(col, vec3(2.2));\n"
+    "  o = vec4(col, 1.0);\n"
+    "}\n";
+
 // the landmark models: lit by the room's ambient light, a little sun and the screen, and fogged like everything else
 static const char *MODEL_VS =
     "#version 300 es\n"
@@ -747,6 +801,75 @@ static const char *MODEL_FS =
 static GLuint g_model;
 static GLuint g_prop, g_ball, g_vao_ball, g_vbo_ball;
 static int g_ball_verts;
+static GLuint g_ctl, g_vao_ctl, g_vbo_ctl;
+static int g_ctl_verts;
+
+// ---- the controller mesh: pos, normal, colour, plate coordinates (11 floats per corner), built once ------------------
+static float *g_cm;
+static int g_cm_n, g_cm_cap;
+
+static void cm_vert(v3 p, v3 n, float r, float g, float b, float u, float v) {
+    if (g_cm_n + 11 > g_cm_cap) {
+        g_cm_cap = g_cm_cap ? g_cm_cap * 2 : 4096;
+        g_cm = realloc(g_cm, (size_t) g_cm_cap * sizeof(float));
+    }
+    float *f = g_cm + g_cm_n;
+    f[0] = p.x; f[1] = p.y; f[2] = p.z; f[3] = n.x; f[4] = n.y; f[5] = n.z; f[6] = r; f[7] = g; f[8] = b; f[9] = u; f[10] = v;
+    g_cm_n += 11;
+}
+
+static void cm_basis(v3 axis, v3 *a, v3 *b) {
+    v3 h = fabsf(axis.y) < 0.9f ? v3make(0, 1, 0) : v3make(1, 0, 0);
+    *a = v3norm(v3cross(h, axis));
+    *b = v3cross(axis, *a);
+}
+
+/** A flat disc facing n; paint 1 gives it plate coordinates (v along 'up' projected onto the disc), 0 a plain colour. */
+static void cm_disc(v3 c, v3 n, v3 up, float rad, float cr, float cg, float cb, int paint) {
+    v3 f = v3norm(v3sub(up, v3mul(n, v3dot(up, n))));
+    v3 s = v3cross(f, n);
+    enum { SEG = 32 };
+    for (int i = 0; i < SEG; i++) {
+        float a0 = 6.2831853f * i / SEG, a1 = 6.2831853f * (i + 1) / SEG;
+        float u0 = cosf(a0), v0 = sinf(a0), u1 = cosf(a1), v1 = sinf(a1);
+        v3 p0 = v3add(c, v3add(v3mul(s, u0 * rad), v3mul(f, v0 * rad)));
+        v3 p1 = v3add(c, v3add(v3mul(s, u1 * rad), v3mul(f, v1 * rad)));
+        float pu = paint ? 1.0f : 9.0f;
+        cm_vert(c, n, cr, cg, cb, paint ? 0.0f : 9.0f, 0.0f);
+        cm_vert(p0, n, cr, cg, cb, paint ? u0 : pu, paint ? v0 : pu);
+        cm_vert(p1, n, cr, cg, cb, paint ? u1 : pu, paint ? v1 : pu);
+    }
+}
+
+/** A tube from base along axis (unit) for len with a flat cap at each end. */
+static void cm_tube(v3 base, v3 axis, float len, float rad, float cr, float cg, float cb) {
+    v3 a, b;
+    cm_basis(axis, &a, &b);
+    enum { SEG = 16 };
+    v3 top = v3add(base, v3mul(axis, len));
+    for (int i = 0; i < SEG; i++) {
+        float a0 = 6.2831853f * i / SEG, a1 = 6.2831853f * (i + 1) / SEG;
+        v3 n0 = v3add(v3mul(a, cosf(a0)), v3mul(b, sinf(a0))), n1 = v3add(v3mul(a, cosf(a1)), v3mul(b, sinf(a1)));
+        v3 p0 = v3add(base, v3mul(n0, rad)), p1 = v3add(base, v3mul(n1, rad));
+        v3 q0 = v3add(top, v3mul(n0, rad)), q1 = v3add(top, v3mul(n1, rad));
+        cm_vert(p0, n0, cr, cg, cb, 9, 9); cm_vert(q0, n0, cr, cg, cb, 9, 9); cm_vert(p1, n1, cr, cg, cb, 9, 9);
+        cm_vert(p1, n1, cr, cg, cb, 9, 9); cm_vert(q0, n0, cr, cg, cb, 9, 9); cm_vert(q1, n1, cr, cg, cb, 9, 9);
+        cm_vert(base, v3mul(axis, -1), cr, cg, cb, 9, 9); cm_vert(p1, v3mul(axis, -1), cr, cg, cb, 9, 9); cm_vert(p0, v3mul(axis, -1), cr, cg, cb, 9, 9);
+        cm_vert(top, axis, cr, cg, cb, 9, 9); cm_vert(q0, axis, cr, cg, cb, 9, 9); cm_vert(q1, axis, cr, cg, cb, 9, 9);
+    }
+}
+
+/** The controller in the pose's own frame (origin at the aim point, -Z forward, +Y up): a handle, a rim, and the painted plate. */
+static void build_controller(void) {
+    v3 n = v3norm(v3make(0, 0.90f, 0.44f));         // the plate faces up and a little back, towards the thumb
+    v3 plate = v3make(0, 0.004f, 0.052f);
+    v3 d = v3norm(v3make(0, -0.93f, 0.37f));         // the handle runs down and a little back from under the plate
+    cm_tube(v3add(plate, v3mul(n, -0.020f)), d, 0.112f, 0.0185f, 0.30f, 0.31f, 0.36f);
+    cm_tube(v3add(plate, v3mul(n, -0.016f)), n, 0.012f, 0.0375f, 0.42f, 0.43f, 0.50f);   // the rim
+    cm_tube(v3add(plate, v3make(0, -0.012f, -0.022f)), v3make(0, 0, -1), 0.040f, 0.0105f, 0.30f, 0.31f, 0.36f);  // the nose, pointing the way the ray goes
+    cm_disc(v3add(plate, v3mul(n, -0.003f)), n, v3make(0, 0, -1), 0.0315f, 0.9f, 0.9f, 0.9f, 1);  // the painted plate
+    g_ctl_verts = g_cm_n / 11;
+}
 
 static GLuint g_room;
 
@@ -758,7 +881,7 @@ static int g_small_cur;  // which of the two small pictures is the newest
 
 static GLuint g_flat, g_blit, g_glow;
 static GLint u_flat_mvp, u_flat_color, u_flat_srgb;
-static GLint u_blit_tex, u_blit_st, u_blit_cursor, u_blit_srgb, u_blit_aspect;
+static GLint u_blit_tex, u_blit_st, u_blit_cursor, u_blit_srgb, u_blit_aspect, u_blit_bc;
 static GLint u_glow_tex, u_glow_st, u_glow_mvp, u_glow_half, u_glow_gain, u_glow_srgb, u_glow_margin;
 static GLuint g_ext_tex;                 // the WebView's picture
 static GLuint g_vao_empty, g_vao_cube, g_vao_lines, g_vao_glow;
@@ -804,6 +927,7 @@ static void gl_setup(void) {
     u_blit_cursor = glGetUniformLocation(g_blit, "uCursor");
     u_blit_srgb = glGetUniformLocation(g_blit, "uSrgb");
     u_blit_aspect = glGetUniformLocation(g_blit, "uAspect");
+    u_blit_bc = glGetUniformLocation(g_blit, "uBC");
     g_glow = program(GLOW_VS, GLOW_FS);
     u_glow_tex = glGetUniformLocation(g_glow, "uSmall");
     u_glow_mvp = glGetUniformLocation(g_glow, "uMVP");
@@ -816,6 +940,24 @@ static void gl_setup(void) {
     g_prop = program(PROP_VS, PROP_FS);
     g_ball = program(BALL_VS, BALL_FS);
     g_model = program(MODEL_VS, MODEL_FS);
+    g_ctl = program(CTRL_VS, CTRL_FS);
+    build_controller();
+    glGenVertexArrays(1, &g_vao_ctl);
+    glGenBuffers(1, &g_vbo_ctl);
+    glBindVertexArray(g_vao_ctl);
+    glBindBuffer(GL_ARRAY_BUFFER, g_vbo_ctl);
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr) g_cm_n * sizeof(float), g_cm, GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 44, (void *) 0);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 44, (void *) 12);
+    glEnableVertexAttribArray(2);
+    glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, 44, (void *) 24);
+    glEnableVertexAttribArray(3);
+    glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, 44, (void *) 36);
+    glBindVertexArray(0);
+    free(g_cm);
+    g_cm = NULL;
     {   // a unit sphere for the hands: 12 bands of 24 quads
         enum { LAT = 12, LON = 24 };
         static float sph[LAT * LON * 6 * 3];
@@ -960,6 +1102,8 @@ static XrSystemId g_sys;
 static XrSession g_session;
 static XrSpace g_space;
 static chain_t g_eye[2], g_screen, g_kb, g_wr, g_sp;
+static chain_t g_ovl[2];        // the layer drawn on top of the screen: only hands and the laser, on a clear background
+static int g_ovl_state;         // 0 not made yet, 1 ready, -1 could not be made
 static GLuint g_depth[2];
 static int g_view_w, g_view_h, g_has_cyl;
 static int64_t g_format;
@@ -1245,8 +1389,9 @@ typedef struct {
 
 static hand_t g_hp[2];
 static float g_in[32];
-// g_in layout: 0..16 gamepad buttons, 17..20 gamepad axes, 21 panel under the ray (0 none, 1 screen, 2 keyboard),
-// 22 u, 23 v, 24 right trigger, 25 right stick up/down (up positive), 26 wrist button touched this frame (-1 none)
+// g_in layout: 0..16 gamepad buttons, 17..20 gamepad axes, 21 panel under the ray (0 none, 1 screen, 2 keyboard,
+// 3 settings, 4 menu), 22 u, 23 v, 24 trigger of the hand holding the Poke Ball, 25 that hand's stick up/down (up positive),
+// 26 unused, 27 which hand holds the Poke Ball (-1 none, 0 left, 1 right), 28 that hand's lower face button (A or X)
 
 static float get_float(XrAction a, int hand) {
     XrActionStateGetInfo gi = {XR_TYPE_ACTION_STATE_GET_INFO};
@@ -1334,10 +1479,22 @@ static int hit_screen(v3 o, v3 d, float *t, float *u, float *v) {
 static float g_ray_len = 3.0f;                  // how long to draw the pointer ray
 static float g_cursor_u, g_cursor_v;            // pointer dot on the screen (v from the top)
 static int g_cursor_on;
-static v3 g_wr_p, g_wr_x, g_wr_y, g_wr_z;       // wrist panel
+static v3 g_wr_p, g_wr_x, g_wr_y, g_wr_z;       // the menu panel, on the player's right
+static XrPosef g_wr_pose;
 static v3 g_set_p, g_set_x, g_set_y, g_set_n;   // settings panel, off to the right of the screen
 static XrPosef g_set_pose;
 static int g_wr_valid;
+
+// the two stations on the player's right: [0] the Poke Ball (grab it to point), [1] the Touch controllers (put it back here)
+static v3 g_stn[2];
+static int g_hold = -1;                         // which hand holds the Poke Ball: -1 none, 0 left, 1 right
+static int g_armed[2] = {1, 1};                 // a hand must leave the zones before it can use them again
+static float g_near_t[2];                       // how close a hand is to each station (for the glow), 0 to 1
+
+/** Where a hand feels it is: a little behind the aim point, in the middle of the controller. */
+static v3 hand_centre(int h) {
+    return v3add(g_hp[h].pos, v3mul(g_hp[h].az, 0.06f));
+}
 
 static void update_input(XrTime display_time, const XrView views[2]) {
     XrActiveActionSet active = {g_set, XR_NULL_PATH};
@@ -1360,6 +1517,49 @@ static void update_input(XrTime display_time, const XrView views[2]) {
         }
     }
 
+    v3 head = v3make((views[0].pose.position.x + views[1].pose.position.x) * 0.5f,
+                     (views[0].pose.position.y + views[1].pose.position.y) * 0.5f,
+                     (views[0].pose.position.z + views[1].pose.position.z) * 0.5f);
+
+    // the stations sit to the player's right at about elbow height, fixed in the room (Recenter moves them with the screen)
+    if (g_have_base) {
+        v3 right = psi_x(), back = psi_z();
+        v3 anchor = v3add(g_head, v3make(0, -0.50f, 0));
+        anchor = v3add(anchor, v3mul(right, 0.42f));
+        g_stn[0] = v3add(anchor, v3mul(back, -0.13f));
+        g_stn[1] = v3add(anchor, v3mul(back, 0.13f));
+        for (int h = 0; h < 2; h++) {
+            if (!g_hp[h].valid) continue;
+            v3 c = hand_centre(h);
+            float dB = sqrtf(v3dot(v3sub(c, g_stn[0]), v3sub(c, g_stn[0])));
+            float dC = sqrtf(v3dot(v3sub(c, g_stn[1]), v3sub(c, g_stn[1])));
+            if (dB > ZONE_R * 1.7f && dC > ZONE_R * 1.7f) g_armed[h] = 1;
+            if (g_armed[h]) {
+                if (dB < ZONE_R) {         // into the Poke Ball's zone: take it (or, if this hand has it, put it back)
+                    g_hold = g_hold == h ? -1 : h;
+                    g_armed[h] = 0;
+                    buzz(h, 0.5f, 0.08f);
+                } else if (dC < ZONE_R && g_hold == h) {  // into the controllers' zone: put the ball back
+                    g_hold = -1;
+                    g_armed[h] = 0;
+                    buzz(h, 0.35f, 0.06f);
+                }
+            }
+        }
+    }
+    for (int s = 0; s < 2; s++) {  // how near the nearest hand is, for the zone's glow
+        float best = 0;
+        for (int h = 0; h < 2; h++) {
+            if (!g_hp[h].valid || !g_have_base) continue;
+            v3 c = hand_centre(h);
+            float dd = sqrtf(v3dot(v3sub(c, g_stn[s]), v3sub(c, g_stn[s])));
+            float t = 1.0f - (dd - ZONE_R) / 0.25f;
+            if (t > best) best = t < 0 ? 0 : t > 1 ? 1 : t;
+        }
+        g_near_t[s] = best;
+    }
+    int ph = g_hold;  // the pointer hand, or -1
+
     // gamepad: standard layout. Right hand A/B are the pad's A/B, left hand X/Y are X/Y.
     float lx, ly, rx, ry;
     get_stick(0, &lx, &ly);
@@ -1380,21 +1580,26 @@ static void update_input(XrTime display_time, const XrView views[2]) {
     g_in[18] = -ly;  // pad: up is negative
     g_in[19] = rx;
     g_in[20] = -ry;
-    g_in[24] = g_in[7];
-    g_in[25] = ry;
+    g_in[24] = ph == 0 ? g_in[6] : g_in[7];  // the pointer hand's trigger
+    g_in[25] = ph == 0 ? ly : ry;            // and its stick, which scrolls
     g_in[26] = -1;
+    g_in[27] = (float) ph;
+    g_in[28] = ph == 0 ? g_in[2] : g_in[0];
 
-    v3 head = v3make((views[0].pose.position.x + views[1].pose.position.x) * 0.5f,
-                     (views[0].pose.position.y + views[1].pose.position.y) * 0.5f,
-                     (views[0].pose.position.z + views[1].pose.position.z) * 0.5f);
-
-    // the wrist panel floats just above the left controller and faces the head
-    g_wr_valid = g_hp[0].valid;
+    // the menu panel floats on the player's right, a little below eye level, turned towards the head; it is worked with the laser
+    g_wr_valid = g_have_base;
     if (g_wr_valid) {
-        g_wr_p = v3add(g_hp[0].pos, v3make(0, 0.09f, 0));
-        g_wr_z = v3norm(v3sub(head, g_wr_p));
+        float th = 0.90f, dist = 1.15f;
+        v3 dir = v3add(v3mul(psi_x(), sinf(th)), v3mul(psi_z(), -cosf(th)));
+        g_wr_p = v3add(g_head, v3mul(dir, dist));
+        g_wr_p.y = g_head.y - 0.12f;
+        g_wr_z = v3norm(v3make(g_head.x - g_wr_p.x, 0, g_head.z - g_wr_p.z));
         g_wr_x = v3norm(v3cross(v3make(0, 1, 0), g_wr_z));
         g_wr_y = v3cross(g_wr_z, g_wr_x);
+        g_wr_pose.orientation = quat_from_basis(g_wr_x, g_wr_y, g_wr_z);
+        g_wr_pose.position.x = g_wr_p.x;
+        g_wr_pose.position.y = g_wr_p.y;
+        g_wr_pose.position.z = g_wr_p.z;
     }
 
     // the settings panel: off to the right of the screen (further out for a wider screen), turned toward the head
@@ -1412,41 +1617,20 @@ static void update_input(XrTime display_time, const XrView views[2]) {
         g_set_pose.position.z = g_set_p.z;
     }
 
-    // touching a wrist button with the right controller's tip
-    static int was_inside;
-    static float prev_d = -1;
-    static double last_poke;
-    if (g_wr_valid && g_hp[1].valid) {
-        v3 rel = v3sub(g_hp[1].pos, g_wr_p);
-        float d = v3dot(rel, g_wr_z), a = v3dot(rel, g_wr_x), bb = v3dot(rel, g_wr_y);
-        int inside = fabsf(a) < WR_SIZE_W * 0.5f && fabsf(bb) < WR_SIZE_H * 0.5f && d > -0.03f && d < 0.012f;
-        double now = now_s();
-        if (inside && !was_inside && prev_d > 0.0f && now - last_poke > 0.4) {
-            // six buttons, three across and two down: 0 keyboard, 1 mode, 2 settings, 3 home, 4 recenter, 5 reload
-            int col = a < -WR_SIZE_W / 6 ? 0 : a > WR_SIZE_W / 6 ? 2 : 1;
-            int idx = (bb > 0 ? 0 : 3) + col;
-            g_in[26] = (float) idx;
-            last_poke = now;
-            buzz(1, 0.6f, 0.06f);
-            if (idx == 4) g_recenter = 1;
-        }
-        was_inside = inside;
-        prev_d = d;
-    } else {
-        was_inside = 0;
-    }
-
-    // the pointer ray (right controller) against the keyboard and the screen
+    // the pointer ray, from the Poke Ball's button in the hand that holds it, against the keyboard, settings, menu and screen
     g_cursor_on = 0;
     g_ray_len = 3.0f;
-    if (g_ui_pointer && g_hp[1].valid && g_have_base) {
-        v3 o = g_hp[1].pos, d = v3norm(v3mul(g_hp[1].az, -1.0f));
+    if (ph >= 0 && g_hp[ph].valid && g_have_base) {
+        v3 o = g_hp[ph].pos, d = v3norm(v3mul(g_hp[ph].az, -1.0f));
         float t, u, v;
         if (g_ui_kb && hit_quad(o, d, g_kb_p, g_kb_x, g_kb_y, g_kb_n, KB_WIDTH, KB_WIDTH * KB_H / KB_W, &t, &u, &v)) {
             g_in[21] = 2; g_in[22] = u; g_in[23] = v;
             g_ray_len = t;
         } else if (g_ui_set && hit_quad(o, d, g_set_p, g_set_x, g_set_y, g_set_n, SET_WIDTH, SET_WIDTH * SET_H / SET_W, &t, &u, &v)) {
             g_in[21] = 3; g_in[22] = u; g_in[23] = v;
+            g_ray_len = t;
+        } else if (g_wr_valid && hit_quad(o, d, g_wr_p, g_wr_x, g_wr_y, g_wr_z, WR_SIZE_W, WR_SIZE_H, &t, &u, &v)) {
+            g_in[21] = 4; g_in[22] = u; g_in[23] = v;
             g_ray_len = t;
         } else if (hit_screen(o, d, &t, &u, &v)) {
             g_in[21] = 1; g_in[22] = u; g_in[23] = v;
@@ -1501,9 +1685,11 @@ static void blit_screen(void) {
     (*env)->GetFloatArrayRegion(env, g_mat_arr, 0, 16, g_st_mat);
 
     static int last_cursor_on;
-    static float last_cu, last_cv;
-    int changed = stamp != g_last_stamp || g_cursor_on != last_cursor_on ||
+    static float last_cu, last_cv, last_b = -1, last_c = -1;
+    int changed = stamp != g_last_stamp || g_cursor_on != last_cursor_on || g_bright != last_b || g_contrast != last_c ||
                   (g_cursor_on && (g_cursor_u != last_cu || g_cursor_v != last_cv));
+    last_b = g_bright;
+    last_c = g_contrast;
     if (!changed && g_screen.ready) return;
     if (stamp != g_last_stamp) {
         g_screen_frames++;
@@ -1549,6 +1735,7 @@ static void blit_screen(void) {
     glUniform4f(u_blit_cursor, g_cursor_u, 1.0f - g_cursor_v, 0.011f, g_cursor_on ? 1.0f : 0.0f);
     glUniform1f(u_blit_srgb, g_srgb ? 1.0f : 0.0f);
     glUniform1f(u_blit_aspect, (float) sw / sh);
+    glUniform2f(u_blit_bc, g_bright, g_contrast);
     glBindVertexArray(g_vao_empty);
     glDrawArrays(GL_TRIANGLES, 0, 3);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -1733,18 +1920,112 @@ static void draw_models(mat4 vp, const XrView *view) {
     glBindVertexArray(0);
 }
 
-/** One hand: a Poke Ball (left) or a Great Ball (right), where the controller is. */
-static void draw_ball(mat4 vp, int hand) {
-    v3 c = v3add(g_hp[hand].pos, v3mul(g_hp[hand].az, 0.075f));
-    const float r = 0.058f;
-    mat4 m = m4_basis(c, v3mul(g_hp[hand].ax, r), v3mul(g_hp[hand].ay, r), v3mul(g_hp[hand].az, r));
+static float ambient_now(int room) { return room ? g_room_amb : 0.6f; }
+
+/** A sphere (the ball program must be in use and its vertices bound). kind 0 is the Poke Ball, 2 a faint bubble. */
+static void draw_ball_at(mat4 vp, v3 c, v3 ax, v3 ay, v3 az, float r, float kind, v3 tint, float alpha) {
+    mat4 m = m4_basis(c, v3mul(ax, r), v3mul(ay, r), v3mul(az, r));
     mat4 mvp = m4_mul(vp, m);
-    float rot[9] = {g_hp[hand].ax.x, g_hp[hand].ax.y, g_hp[hand].ax.z, g_hp[hand].ay.x, g_hp[hand].ay.y, g_hp[hand].ay.z,
-                    g_hp[hand].az.x, g_hp[hand].az.y, g_hp[hand].az.z};
+    float rot[9] = {ax.x, ax.y, ax.z, ay.x, ay.y, ay.z, az.x, az.y, az.z};
     glUniformMatrix4fv(glGetUniformLocation(g_ball, "uMVP"), 1, GL_FALSE, mvp.m);
     glUniformMatrix3fv(glGetUniformLocation(g_ball, "uRot"), 1, GL_FALSE, rot);
-    glUniform1f(glGetUniformLocation(g_ball, "uKind"), hand == 0 ? 0.0f : 1.0f);
+    glUniform1f(glGetUniformLocation(g_ball, "uKind"), kind);
+    glUniform3f(glGetUniformLocation(g_ball, "uTint"), tint.x, tint.y, tint.z);
+    glUniform1f(glGetUniformLocation(g_ball, "uAlpha"), alpha);
     glDrawArrays(GL_TRIANGLES, 0, g_ball_verts);
+}
+
+/** A Touch controller at a pose given by its axes (the model's own -Z is the way it points). */
+static void draw_controller_at(mat4 vp, v3 o, v3 ax, v3 ay, v3 az) {
+    mat4 mvp = m4_mul(vp, m4_basis(o, ax, ay, az));
+    float rot[9] = {ax.x, ax.y, ax.z, ay.x, ay.y, ay.z, az.x, az.y, az.z};
+    glUniformMatrix4fv(glGetUniformLocation(g_ctl, "uMVP"), 1, GL_FALSE, mvp.m);
+    glUniformMatrix3fv(glGetUniformLocation(g_ctl, "uRot"), 1, GL_FALSE, rot);
+    glDrawArrays(GL_TRIANGLES, 0, g_ctl_verts);
+}
+
+/** The hands: a Touch controller with a Poke Ball painted on it in each, except the hand holding the Poke Ball, which also
+ *  has the red laser coming out of the ball's button. Drawn into the eye's picture, and again (alone) over the screen. */
+static void draw_hands(mat4 vp, int room) {
+    glEnable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glDepthMask(GL_TRUE);
+    glUseProgram(g_ctl);
+    glUniform1f(glGetUniformLocation(g_ctl, "uSrgb"), g_srgb ? 1.0f : 0.0f);
+    glUniform1f(glGetUniformLocation(g_ctl, "uAmb"), ambient_now(room));
+    glBindVertexArray(g_vao_ctl);
+    for (int h = 0; h < 2; h++) {
+        if (g_hp[h].valid && h != g_hold) draw_controller_at(vp, g_hp[h].pos, g_hp[h].ax, g_hp[h].ay, g_hp[h].az);
+    }
+    if (g_hold >= 0 && g_hp[g_hold].valid) {
+        hand_t *p = &g_hp[g_hold];
+        const float r = 0.042f;  // the ball's button is on its front, right at the aim point
+        glUseProgram(g_ball);
+        glUniform1f(glGetUniformLocation(g_ball, "uSrgb"), g_srgb ? 1.0f : 0.0f);
+        glUniform1f(glGetUniformLocation(g_ball, "uAmb"), ambient_now(room));
+        glBindVertexArray(g_vao_ball);
+        draw_ball_at(vp, v3add(p->pos, v3mul(p->az, r)), p->ax, p->ay, p->az, r, 0.0f, v3make(1, 1, 1), 1.0f);
+        // the laser
+        glUseProgram(g_flat);
+        glUniform1f(u_flat_srgb, g_srgb ? 1.0f : 0.0f);
+        glBindVertexArray(g_vao_cube);
+        v3 d = v3norm(v3mul(p->az, -1.0f));
+        v3 side = v3norm(v3cross(d, v3make(0, 1, 0)));
+        v3 up = v3cross(side, d);
+        v3 c = v3add(p->pos, v3mul(d, g_ray_len * 0.5f));
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glDepthMask(GL_FALSE);
+        mat4 m = m4_basis(c, v3mul(side, 0.014f), v3mul(up, 0.014f), v3mul(d, g_ray_len));
+        glUniformMatrix4fv(u_flat_mvp, 1, GL_FALSE, m4_mul(vp, m).m);
+        glUniform4f(u_flat_color, 1.0f, 0.15f, 0.12f, 0.22f);
+        glDrawArrays(GL_TRIANGLES, 0, 36);
+        glDepthMask(GL_TRUE);
+        glDisable(GL_BLEND);
+        draw_box(vp, c, side, up, d, v3make(0.0045f, 0.0045f, g_ray_len), 1.0f, 0.12f, 0.10f);
+    }
+    glBindVertexArray(0);
+}
+
+/** The Poke Ball and the Touch controllers on the player's right, each inside a faint bubble that shows the zone to reach into. */
+static void draw_stations(mat4 vp, int room) {
+    if (!g_have_base) return;
+    v3 up = v3make(0, 1, 0), right = psi_x(), back = psi_z();
+    double t = now_s();
+    glEnable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    // the Poke Ball waiting for a hand (hidden while a hand has it)
+    glUseProgram(g_ball);
+    glUniform1f(glGetUniformLocation(g_ball, "uSrgb"), g_srgb ? 1.0f : 0.0f);
+    glUniform1f(glGetUniformLocation(g_ball, "uAmb"), ambient_now(room));
+    glBindVertexArray(g_vao_ball);
+    if (g_hold < 0) {
+        v3 c = v3add(g_stn[0], v3make(0, 0.012f * sinf((float) t * 2.2f), 0));
+        v3 az = v3norm(v3make(g_head.x - c.x, 0, g_head.z - c.z));  // the button faces the player
+        v3 ax = v3norm(v3cross(up, az));
+        v3 ay = v3cross(az, ax);
+        draw_ball_at(vp, c, ax, ay, az, 0.042f, 0.0f, v3make(1, 1, 1), 1.0f);
+    }
+    // the Touch controllers, standing side by side
+    glUseProgram(g_ctl);
+    glUniform1f(glGetUniformLocation(g_ctl, "uSrgb"), g_srgb ? 1.0f : 0.0f);
+    glUniform1f(glGetUniformLocation(g_ctl, "uAmb"), ambient_now(room));
+    glBindVertexArray(g_vao_ctl);
+    for (int s = -1; s <= 1; s += 2) {
+        v3 o = v3add(g_stn[1], v3add(v3mul(right, 0.045f * s), v3add(v3mul(up, 0.04f), v3mul(back, -0.07f))));
+        draw_controller_at(vp, o, right, up, back);
+    }
+    // the zones: a bubble each, stronger as a hand comes near
+    glUseProgram(g_ball);
+    glBindVertexArray(g_vao_ball);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glDepthMask(GL_FALSE);
+    draw_ball_at(vp, g_stn[0], right, up, back, ZONE_R, 2.0f, v3make(1.0f, 0.45f, 0.42f), 0.10f + 0.22f * g_near_t[0]);
+    draw_ball_at(vp, g_stn[1], right, up, back, ZONE_R, 2.0f, v3make(0.50f, 0.75f, 1.0f), 0.10f + 0.22f * g_near_t[1]);
+    glDepthMask(GL_TRUE);
+    glDisable(GL_BLEND);
+    glBindVertexArray(0);
 }
 
 static void render_eye(int eye, const XrView *view) {
@@ -1797,27 +2078,43 @@ static void render_eye(int eye, const XrView *view) {
         glDrawArrays(GL_LINES, 0, g_line_verts);
     }
 
-    glUseProgram(g_ball);
-    glUniform1f(glGetUniformLocation(g_ball, "uSrgb"), g_srgb ? 1.0f : 0.0f);
-    glUniform1f(glGetUniformLocation(g_ball, "uAmb"), room ? g_room_amb : 0.6f);
-    glBindVertexArray(g_vao_ball);
-    for (int h = 0; h < 2; h++) {
-        if (g_hp[h].valid) draw_ball(vp, h);
-    }
-    glUseProgram(g_flat);
-    glUniform1f(u_flat_srgb, g_srgb ? 1.0f : 0.0f);
-    glBindVertexArray(g_vao_cube);
-    if (g_ui_pointer && g_hp[1].valid) {  // the pointer ray
-        v3 d = v3norm(v3mul(g_hp[1].az, -1.0f));
-        v3 side = v3norm(v3cross(d, v3make(0, 1, 0)));
-        v3 up = v3cross(side, d);
-        v3 c = v3add(g_hp[1].pos, v3mul(d, g_ray_len * 0.5f));
-        draw_box(vp, c, side, up, d, v3make(0.004f, 0.004f, g_ray_len), 1.0f, 1.0f, 1.0f);
-    }
+    draw_stations(vp, room);
+    if (!(g_hands_over && g_ovl_state == 1)) draw_hands(vp, room);  // otherwise they are drawn over the screen instead
 
     glBindVertexArray(0);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     chain_release(&g_eye[eye]);
+}
+
+/** Only the hands and the laser, on a clear background: a layer shown on top of the screen. */
+static void render_overlay(int eye, const XrView *view) {
+    uint32_t idx;
+    if (!chain_acquire(&g_ovl[eye], &idx)) return;
+    glBindFramebuffer(GL_FRAMEBUFFER, g_ovl[eye].fbo[idx]);
+    glViewport(0, 0, g_view_w, g_view_h);
+    glClearColor(0, 0, 0, 0);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glDisable(GL_CULL_FACE);
+    mat4 vp = m4_mul(m4_proj(view->fov, 0.05f, 60.0f), m4_view(view->pose));
+    draw_hands(vp, g_room_on && g_have_base);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    chain_release(&g_ovl[eye]);
+}
+
+/** The swapchains for that layer; made the first time they are wanted. */
+static void overlay_make(void) {
+    g_ovl_state = -1;
+    for (int e = 0; e < 2; e++) {
+        if (!make_chain(&g_ovl[e], g_view_w, g_view_h, 1)) return;
+        for (uint32_t i = 0; i < g_ovl[e].count; i++) {
+            glBindFramebuffer(GL_FRAMEBUFFER, g_ovl[e].fbo[i]);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_ovl[e].img[i].image, 0);
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, g_depth[e]);
+        }
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    g_ovl_state = 1;
+    vlog("hands-over-screen layer made");
 }
 
 // ---- the thread -------------------------------------------------------------------------------------------------
@@ -1909,7 +2206,9 @@ static void *vr_thread(void *arg) {
         XrCompositionLayerQuad kb_quad = {XR_TYPE_COMPOSITION_LAYER_QUAD};
         XrCompositionLayerQuad wr_quad = {XR_TYPE_COMPOSITION_LAYER_QUAD};
         XrCompositionLayerQuad set_quad = {XR_TYPE_COMPOSITION_LAYER_QUAD};
-        const XrCompositionLayerBaseHeader *layers[6];
+        XrCompositionLayerProjectionView pv2[2];
+        XrCompositionLayerProjection proj2 = {XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+        const XrCompositionLayerBaseHeader *layers[8];
         uint32_t layer_count = 0;
 
         if (fs.shouldRender) {
@@ -1923,10 +2222,12 @@ static void *vr_thread(void *arg) {
             if (XR_SUCCEEDED(xrLocateViews(g_session, &vli, &vs, 2, &vc, views)) &&
                 (vs.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT) &&
                 (vs.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT)) {
-                if (!g_have_base || g_recenter) {
+                if (!g_have_base || g_recenter || g_recenter_req) {
                     place_base(views);
                     g_recenter = 0;
+                    g_recenter_req = 0;
                 }
+                if (g_hands_over && g_ovl_state == 0) overlay_make();
                 update_input(fs.predictedDisplayTime, views);
                 send_input();
                 upload_panel(0, &g_kb, g_panel_px0);
@@ -2013,13 +2314,27 @@ static void *vr_thread(void *arg) {
                     wr_quad.subImage.swapchain = g_wr.sc;
                     wr_quad.subImage.imageRect.extent.width = WR_W;
                     wr_quad.subImage.imageRect.extent.height = WR_H;
-                    wr_quad.pose.orientation = quat_from_basis(g_wr_x, g_wr_y, g_wr_z);
-                    wr_quad.pose.position.x = g_wr_p.x;
-                    wr_quad.pose.position.y = g_wr_p.y;
-                    wr_quad.pose.position.z = g_wr_p.z;
+                    wr_quad.pose = g_wr_pose;
                     wr_quad.size.width = WR_SIZE_W;
                     wr_quad.size.height = WR_SIZE_H;
                     layers[layer_count++] = (const XrCompositionLayerBaseHeader *) &wr_quad;
+                }
+                if (g_hands_over && g_ovl_state == 1) {  // hands and laser on top of everything, screen included
+                    for (int e = 0; e < 2; e++) {
+                        render_overlay(e, &views[e]);
+                        memset(&pv2[e], 0, sizeof pv2[e]);
+                        pv2[e].type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
+                        pv2[e].pose = views[e].pose;
+                        pv2[e].fov = views[e].fov;
+                        pv2[e].subImage.swapchain = g_ovl[e].sc;
+                        pv2[e].subImage.imageRect.extent.width = g_view_w;
+                        pv2[e].subImage.imageRect.extent.height = g_view_h;
+                    }
+                    proj2.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+                    proj2.space = g_space;
+                    proj2.viewCount = 2;
+                    proj2.views = pv2;
+                    layers[layer_count++] = (const XrCompositionLayerBaseHeader *) &proj2;
                 }
                 if (++frames == 1) vlog("first VR frame drawn");
                 stat_frames++;

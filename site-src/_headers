@@ -1,0 +1,8 @@
+﻿/version.json
+  Cache-Control: no-store
+  Access-Control-Allow-Origin: *
+/*.apk
+  Content-Type: application/vnd.android.package-archive
+  Cache-Control: public, max-age=300
+/index.html
+  Cache-Control: no-cache

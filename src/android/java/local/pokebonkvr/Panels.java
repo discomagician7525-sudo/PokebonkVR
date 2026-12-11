@@ -16,13 +16,19 @@ import java.util.ArrayList;
  */
 final class Panels {
     static final int KB_W = 1000, KB_H = 360;
-    static final int WR_W = 600, WR_H = 400;
-    static final int SET_W = 720, SET_H = 920;
+    static final int WR_W = 600, WR_H = 660;  // the menu panel on the player's right
+    static final int SET_W = 720, SET_H = 990;
 
-    /** Settings rows, top to bottom; each has a label, a value and a left and right arrow. */
-    static final String[] SETTING_LABELS = {"Resolution", "Game sharpness", "Interface size", "Theme", "Volume", "Glow", "Room", "Room light"};
-    static final int SET_ROW_TOP = 90, SET_ROW_H = 88;
+    /** Settings rows, top to bottom; each has a label, a value and a left and right arrow. The last one is a tick box. */
+    static final String[] SETTING_LABELS = {"Resolution", "Game sharpness", "Interface size", "Theme", "Volume", "Glow",
+            "Brightness", "Contrast", "Room", "Room light", "Screen has no\nobstructions"};
+    static final int CHECK_ROW = 10;
+    static final int SET_ROW_TOP = 90, SET_ROW_H = 72;
     static final int SET_RELOAD = 100, SET_CLOSE = 101;
+
+    /** The menu's six buttons, two across and three down. */
+    static final int MENU_KEYBOARD = 0, MENU_SETTINGS = 1, MENU_HOME = 2, MENU_RECENTER = 3, MENU_RELOAD = 4, MENU_UPDATE = 5;
+    static final int MENU_BUTTONS_H = 570;  // the buttons fill this much of the panel's height; the hint is below
 
     static final int NORMAL = 0, SHIFT = 1, CLOSE = 2, SYMBOLS = 3, LETTERS = 4;
 
@@ -214,10 +220,17 @@ final class Panels {
             float top = SET_ROW_TOP + i * SET_ROW_H;
             text.setTextAlign(Paint.Align.LEFT);
             text.setColor(Color.rgb(205, 200, 235));
-            text.setTextSize(32);
-            c.drawText(SETTING_LABELS[i], 28, top + 55, text);
+            String[] label = SETTING_LABELS[i].split("\n");
+            if (label.length == 1) {
+                text.setTextSize(32);
+                c.drawText(label[0], 28, top + 47, text);
+            } else {  // a long label on two lines
+                text.setTextSize(25);
+                c.drawText(label[0], 28, top + 32, text);
+                c.drawText(label[1], 28, top + 62, text);
+            }
             for (int side = 0; side < 2; side++) {
-                RectF arrow = side == 0 ? new RectF(310, top + 9, 395, top + 79) : new RectF(625, top + 9, 710, top + 79);
+                RectF arrow = side == 0 ? new RectF(310, top + 5, 395, top + 67) : new RectF(625, top + 5, 710, top + 67);
                 fill.setColor(hover == i * 2 + side ? Color.rgb(250, 200, 60) : Color.rgb(70, 100, 150));
                 c.drawRoundRect(arrow, 14, 14, fill);
                 text.setTextAlign(Paint.Align.CENTER);
@@ -228,7 +241,28 @@ final class Panels {
             text.setTextAlign(Paint.Align.CENTER);
             text.setColor(Color.WHITE);
             text.setTextSize(30);
-            c.drawText(values[i], 510, top + 54, text);
+            if (i == CHECK_ROW) {  // a tick box and its words
+                boolean on = "1".equals(values[i]);
+                RectF box = new RectF(430, top + 18, 466, top + 54);
+                fill.setColor(on ? Color.rgb(60, 130, 90) : Color.rgb(54, 48, 84));
+                c.drawRoundRect(box, 6, 6, fill);
+                edge.setColor(Color.rgb(160, 150, 220));
+                c.drawRoundRect(box, 6, 6, edge);
+                if (on) {
+                    Paint tick = new Paint(Paint.ANTI_ALIAS_FLAG);
+                    tick.setColor(Color.WHITE);
+                    tick.setStyle(Paint.Style.STROKE);
+                    tick.setStrokeWidth(5);
+                    c.drawLine(437, top + 37, 444, top + 46, tick);
+                    c.drawLine(444, top + 46, 460, top + 25, tick);
+                }
+                text.setTextSize(26);
+                text.setTextAlign(Paint.Align.LEFT);
+                c.drawText(on ? "Checked" : "Unchecked", 478, top + 45, text);
+                text.setTextAlign(Paint.Align.CENTER);
+            } else {
+                c.drawText(values[i], 510, top + 46, text);
+            }
         }
         float footerTop = SET_ROW_TOP + SETTING_LABELS.length * SET_ROW_H + 15;
         String[] buttons = {"Reload page", "Close"};
@@ -249,29 +283,47 @@ final class Panels {
         return setBytes;
     }
 
-    /** Six big buttons on the left wrist: keyboard, pointer/game mode, settings, home, recenter, reload. */
-    ByteBuffer drawWrist(boolean keyboardOpen, boolean pointer, boolean settingsOpen) {
+    /** Which menu button is at a point on the picture (u, v from 0 to 1, v from the top), or -1. */
+    int menuAt(float u, float v) {
+        float x = u * WR_W, y = v * WR_H;
+        if (y < 0 || y >= MENU_BUTTONS_H) {
+            return -1;
+        }
+        int col = x < WR_W / 2f ? 0 : 1;
+        int row = (int) (y / (MENU_BUTTONS_H / 3f));
+        return row * 2 + col;
+    }
+
+    /**
+     * The menu on the player's right, worked with the laser: keyboard, settings, home, recenter, reload and the update
+     * button (whose words say what it is doing). hover is the button under the laser, or -1.
+     */
+    ByteBuffer drawMenu(boolean keyboardOpen, boolean settingsOpen, int hover, String updateLabel) {
         Canvas c = new Canvas(wrBitmap);
         c.drawColor(Color.rgb(20, 18, 34));
         text.setTextAlign(Paint.Align.CENTER);
-        String[] names = {"Keyboard", pointer ? "Pointer\nmode" : "Game\nmode", "Settings", "Home", "Recenter", "Reload"};
-        boolean[] lit = {keyboardOpen, pointer, settingsOpen, false, false, false};
-        float cw = WR_W / 3f, ch = WR_H / 2f;
+        String[] names = {"Keyboard", "Settings", "Home", "Recenter", "Reload", updateLabel};
+        boolean[] lit = {keyboardOpen, settingsOpen, false, false, false, false};
+        float cw = WR_W / 2f, ch = MENU_BUTTONS_H / 3f;
         for (int i = 0; i < 6; i++) {
-            RectF box = new RectF((i % 3) * cw + 8, (i / 3) * ch + 8, (i % 3 + 1) * cw - 8, (i / 3 + 1) * ch - 8);
-            fill.setColor(lit[i] ? Color.rgb(60, 130, 90) : Color.rgb(54, 48, 84));
-            c.drawRoundRect(box, 18, 18, fill);
+            RectF box = new RectF((i % 2) * cw + 10, (i / 2) * ch + 10, (i % 2 + 1) * cw - 10, (i / 2 + 1) * ch - 10);
+            fill.setColor(i == hover ? Color.rgb(250, 200, 60) : lit[i] ? Color.rgb(60, 130, 90) : Color.rgb(54, 48, 84));
+            c.drawRoundRect(box, 20, 20, fill);
             edge.setColor(Color.rgb(160, 150, 220));
-            c.drawRoundRect(box, 18, 18, edge);
-            text.setColor(Color.WHITE);
-            text.setTextSize(34);
+            c.drawRoundRect(box, 20, 20, edge);
+            text.setColor(i == hover ? Color.BLACK : Color.WHITE);
+            text.setTextSize(i == MENU_UPDATE ? 28 : 38);
             String[] lines = names[i].split("\n");
-            float y = box.centerY() - (lines.length - 1) * 20 + 12;
+            float y = box.centerY() - (lines.length - 1) * (i == MENU_UPDATE ? 18 : 22) + (i == MENU_UPDATE ? 10 : 14);
             for (String line : lines) {
                 c.drawText(line, box.centerX(), y, text);
-                y += 40;
+                y += i == MENU_UPDATE ? 36 : 44;
             }
         }
+        text.setColor(Color.rgb(150, 146, 190));
+        text.setTextSize(22);
+        c.drawText("Reach right: grab the Poke Ball to point,", WR_W / 2f, MENU_BUTTONS_H + 36, text);
+        c.drawText("put it back to play with the controllers", WR_W / 2f, MENU_BUTTONS_H + 64, text);
         wrBytes.clear();
         wrBitmap.copyPixelsToBuffer(wrBytes);
         wrBytes.rewind();

@@ -30,3 +30,6 @@ vendor/openxr/unpacked/prefab/modules/openxr_loader/libs/android.armeabi-v7a/
 vendor/openxr/unpacked/prefab/modules/openxr_loader/libs/android.x86/
 vendor/openxr/unpacked/prefab/modules/openxr_loader/libs/android.x86_64/
 vendor/openxr/unpacked/prefab/modules/openxr_loader/libs/android.arm64-v8a/libopenxr_loader.so
+
+# the built upload folder (made by make-site.cmd)
+site/

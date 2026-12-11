@@ -3,11 +3,13 @@
      the page as a gamepad. Game by CHARCHER, VR port by NICEGUY. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="app.pokebonkvr"
-    android:versionCode="1"
-    android:versionName="1.0">
+    android:versionCode="2"
+    android:versionName="1.1">
 
     <uses-sdk android:minSdkVersion="32" android:targetSdkVersion="32" />
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- "Check for updates": Android still asks the user to confirm, and only accepts a build signed with the same key. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
     <!-- OpenXR: lets the Khronos loader find the headset's runtime -->
     <uses-permission android:name="org.khronos.openxr.permission.OPENXR" />

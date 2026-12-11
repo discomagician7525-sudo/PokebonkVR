@@ -64,6 +64,13 @@ public class VrActivity extends Activity {
     private static final String[] GLOW_NAMES = {"Off", "Low", "Normal", "High"};
     private static final float[] ROOM_LIGHTS = {0.35f, 0.6f, 0.9f};
     private static final String[] ROOM_LIGHT_NAMES = {"Dim", "Normal", "Bright"};
+    // the screen's brightness and contrast (1.0 is as the game draws it)
+    private static final float[] BRIGHTS = {0.5f, 0.6f, 0.7f, 0.8f, 0.9f, 1.0f, 1.1f, 1.2f, 1.3f};
+    private static final float[] CONTRASTS = {0.7f, 0.8f, 0.9f, 1.0f, 1.1f, 1.2f, 1.3f};
+    private int brightIdx = 5, contrastIdx = 3;
+    private boolean unobstructed = true;  // "screen has no obstructions": hands stay behind the screen; unticked, they show over it
+    private int hoverMenu = -1;
+    private String updateLabel = "Check for\nupdates";
     private static final Pattern ZONE_URL = Pattern.compile("/assets/(?:env/([a-z0-9_]+)/|(daycare)/)");
     private int resIdx, sharpIdx, uiIdx = 1, themeIdx, glowIdx = 2;
     // Room: 0 = follows the game (Auto), 1 = Off (the plain dark floor grid), 2 = the main-menu room, 3.. = a zone (Rooms.id(i - 3))
@@ -102,6 +109,10 @@ public class VrActivity extends Activity {
     private static native void nativeSetScreen(int width, int height);
 
     private static native void nativeSetLook(float glow);
+
+    private static native void nativeSetDisplay(float brightness, float contrast, boolean handsOverScreen);
+
+    private static native void nativeRecenter();
 
     private static native void nativeSetRoom(int slot, int width, int height, java.nio.ByteBuffer pixels);
 
@@ -191,11 +202,16 @@ public class VrActivity extends Activity {
         glowIdx = clampIdx(prefs.getInt("glow", 2), GLOWS.length);
         roomIdx = clampIdx(prefs.getInt("room", 0), Rooms.count() + 3);
         roomLightIdx = clampIdx(prefs.getInt("roomlight", 1), ROOM_LIGHTS.length);
+        brightIdx = clampIdx(prefs.getInt("bright", 5), BRIGHTS.length);
+        contrastIdx = clampIdx(prefs.getInt("contrast", 3), CONTRASTS.length);
+        unobstructed = prefs.getBoolean("unobstructed", true);
         SW = RES[resIdx][0];
         SH = RES[resIdx][1];
         computeView();
         nativeSetScreen(SW, SH);
         nativeSetLook(GLOWS[glowIdx]);
+        pushDisplay();
+        registerInstallReceiver();
         buildWebView();
         root = new FrameLayout(this);
         root.addView(web, new FrameLayout.LayoutParams(VW, VH));
@@ -465,10 +481,6 @@ public class VrActivity extends Activity {
             return;
         }
         a.latest = s.clone();
-        final int poke = (int) s[26];
-        if (poke >= 0) {
-            a.runOnUiThread(() -> a.poke(poke));
-        }
     }
 
     static void onExit() {
@@ -547,12 +559,11 @@ public class VrActivity extends Activity {
     }
 
     private void handleInput(float[] s) {
-        // both thumbsticks clicked: switch between game mode and pointer mode without looking for the wrist panel
-        boolean both = s[10] > 0.5f && s[11] > 0.5f;
-        if (both && !bothClicksDown) {
-            setPointerMode(!pointerMode);
+        // pointer mode is "a hand is holding the Poke Ball" (the VR side works that out from where the hands are)
+        boolean holding = s[27] >= 0f;
+        if (holding != pointerMode) {
+            setPointerMode(holding);
         }
-        bothClicksDown = both;
 
         if (pointerMode) {
             sendPad(null);
@@ -593,10 +604,27 @@ public class VrActivity extends Activity {
     private void handlePointer(float[] s) {
         int panel = (int) s[21];
         float u = s[22], v = s[23];
-        // the right trigger or the A button clicks
-        boolean trig = s[24] > (trigDown ? 0.35f : 0.6f) || s[0] > 0.5f;
+        // the trigger or the lower face button (A, or X on the left) of the hand holding the Poke Ball clicks
+        boolean trig = s[24] > (trigDown ? 0.35f : 0.6f) || s[28] > 0.5f;
         boolean edgeDown = trig && !trigDown;
         trigDown = trig;
+
+        if (panel == 4) {  // the menu on the right
+            releaseMouse();
+            int b = panels.menuAt(u, v);
+            if (b != hoverMenu) {
+                hoverMenu = b;
+                redrawMenu();
+            }
+            if (edgeDown && b >= 0) {
+                menuClick(b);
+            }
+            return;
+        }
+        if (hoverMenu != -1) {
+            hoverMenu = -1;
+            redrawMenu();
+        }
 
         if (panel == 2) {  // keyboard
             releaseMouse();
@@ -790,30 +818,38 @@ public class VrActivity extends Activity {
         }
     }
 
-    /**
-     * A wrist button was touched with the right controller: 0 keyboard, 1 pointer/game mode, 2 settings, 3 home,
-     * 4 recenter (native does that), 5 reload.
-     */
-    private void poke(int index) {
+    /** A menu button was clicked with the laser. */
+    private void menuClick(int index) {
         switch (index) {
-            case 0:
+            case Panels.MENU_KEYBOARD:
                 setKeyboard(!keyboardOpen);
                 break;
-            case 1:
-                setPointerMode(!pointerMode);
-                break;
-            case 2:
+            case Panels.MENU_SETTINGS:
                 setSettings(!settingsOpen);
                 break;
-            case 3:
+            case Panels.MENU_HOME:
                 web.loadUrl(HOME);
                 break;
-            case 5:
+            case Panels.MENU_RECENTER:
+                nativeRecenter();
+                break;
+            case Panels.MENU_RELOAD:
                 web.reload();
+                break;
+            case Panels.MENU_UPDATE:
+                updateClicked();
                 break;
             default:
                 break;
         }
+    }
+
+    private void redrawMenu() {
+        nativeSetPanel(1, Panels.WR_W, Panels.WR_H, panels.drawMenu(keyboardOpen, settingsOpen, hoverMenu, updateLabel));
+    }
+
+    private void pushDisplay() {
+        nativeSetDisplay(BRIGHTS[brightIdx], CONTRASTS[contrastIdx], !unobstructed);
     }
 
     private void setKeyboard(boolean on) {
@@ -860,7 +896,97 @@ public class VrActivity extends Activity {
     private void pushPanels() {
         redrawKeyboard();
         redrawSettings();
-        nativeSetPanel(1, Panels.WR_W, Panels.WR_H, panels.drawWrist(keyboardOpen, pointerMode, settingsOpen));
+        redrawMenu();
+    }
+
+    // ---- updates ---------------------------------------------------------------------------------------------------
+
+    private Updater.Info updateFound;     // set when a newer version is waiting to be installed
+    private boolean updateBusy;
+
+    private void setUpdateLabel(String label) {
+        updateLabel = label;
+        redrawMenu();
+    }
+
+    /** The menu's update button: the first click looks for an update, the next one (if there is one) installs it. */
+    private void updateClicked() {
+        if (updateBusy) {
+            return;
+        }
+        final Updater.Info found = updateFound;
+        updateBusy = true;
+        setUpdateLabel(found == null ? "Checking...\n" : "Downloading\n" + found.name + "...");
+        new Thread(() -> {
+            String label;
+            try {
+                if (found == null) {
+                    Updater.Info latest = Updater.fetch();
+                    long mine = installedVersionCode();
+                    if (latest.code > mine) {
+                        updateFound = latest;
+                        label = "Install update\n" + latest.name;
+                    } else {
+                        label = "Up to date\n(" + installedVersionName() + ")";
+                    }
+                } else {
+                    java.io.File apk = Updater.download(this, found);
+                    runOnUiThread(() -> setUpdateLabel("Installing...\n"));
+                    Updater.install(this, apk);
+                    label = "Confirm the\ninstall window";
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "update: " + e);
+                label = "Update failed\ntry again";
+            }
+            final String shown = label;
+            runOnUiThread(() -> {
+                updateBusy = false;
+                setUpdateLabel(shown);
+            });
+        }, "updater").start();
+    }
+
+    private long installedVersionCode() throws Exception {
+        android.content.pm.PackageInfo p = getPackageManager().getPackageInfo(getPackageName(), 0);
+        return p.getLongVersionCode();
+    }
+
+    private String installedVersionName() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Exception e) {
+            return "?";
+        }
+    }
+
+    private final android.content.BroadcastReceiver installStatus = new android.content.BroadcastReceiver() {
+        @Override
+        public void onReceive(android.content.Context context, android.content.Intent intent) {
+            int code = intent.getIntExtra(android.content.pm.PackageInstaller.EXTRA_STATUS, android.content.pm.PackageInstaller.STATUS_FAILURE);
+            if (code == android.content.pm.PackageInstaller.STATUS_PENDING_USER_ACTION) {
+                android.content.Intent confirm = intent.getParcelableExtra(android.content.Intent.EXTRA_INTENT);
+                try {
+                    startActivity(confirm);  // Android's own "Do you want to update this app?" window
+                    return;
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "install window: " + e);
+                }
+            } else if (code == android.content.pm.PackageInstaller.STATUS_SUCCESS) {
+                return;  // the app is replaced and closed by Android
+            }
+            Log.w(TAG, "install: " + intent.getStringExtra(android.content.pm.PackageInstaller.EXTRA_STATUS_MESSAGE));
+            setUpdateLabel("Install failed\n(allow installs?)");
+        }
+    };
+
+    private void registerInstallReceiver() {
+        android.content.IntentFilter filter = new android.content.IntentFilter(Updater.INSTALL_STATUS);
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(installStatus, filter, RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(installStatus, filter);
+        }
     }
 
     // ---- settings ------------------------------------------------------------------------------------------------
@@ -885,7 +1011,9 @@ public class VrActivity extends Activity {
 
     private String[] settingValues() {
         return new String[] {RES_NAMES[resIdx], SHARP_NAMES[sharpIdx], UI_NAMES[uiIdx], THEME_NAMES[themeIdx],
-                volumePercent() + "%", GLOW_NAMES[glowIdx], roomName(), ROOM_LIGHT_NAMES[roomLightIdx]};
+                volumePercent() + "%", GLOW_NAMES[glowIdx], Math.round(BRIGHTS[brightIdx] * 100) + "%",
+                Math.round(CONTRASTS[contrastIdx] * 100) + "%", roomName(), ROOM_LIGHT_NAMES[roomLightIdx],
+                unobstructed ? "1" : "0"};
     }
 
     /** The values the page needs at the start: its layout width in CSS pixels, its pixel ratio and the theme. */
@@ -983,14 +1111,29 @@ public class VrActivity extends Activity {
                 nativeSetLook(GLOWS[glowIdx]);
                 break;
             case 6:
+                brightIdx = clampIdx(brightIdx + dir, BRIGHTS.length);
+                save.putInt("bright", brightIdx);
+                pushDisplay();
+                break;
+            case 7:
+                contrastIdx = clampIdx(contrastIdx + dir, CONTRASTS.length);
+                save.putInt("contrast", contrastIdx);
+                pushDisplay();
+                break;
+            case 8:
                 roomIdx = wrapIdx(roomIdx + dir, Rooms.count() + 3);
                 save.putInt("room", roomIdx);
                 updateRoom();
                 break;
-            default:
+            case 9:
                 roomLightIdx = wrapIdx(roomLightIdx + dir, ROOM_LIGHTS.length);
                 save.putInt("roomlight", roomLightIdx);
                 updateRoom();
+                break;
+            default:
+                unobstructed = !unobstructed;
+                save.putBoolean("unobstructed", unobstructed);
+                pushDisplay();
                 break;
         }
         save.apply();
