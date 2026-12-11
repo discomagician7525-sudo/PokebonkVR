@@ -75,6 +75,17 @@ static unsigned char *g_room_pend[ROOM_SLOTS];
 static int g_room_pw[ROOM_SLOTS], g_room_ph[ROOM_SLOTS], g_room_pdirty[ROOM_SLOTS];
 static unsigned int g_room_tex[ROOM_SLOTS];
 static float g_room_has[ROOM_SLOTS];
+// the Quest controller models (baked by tools/bake-controllers.js), one per hand; Java picks Quest 2 or Quest 3 ones
+typedef struct {
+    float *verts;                  // 9 floats per corner: position, normal, uv, part (0 body, 1 thumbstick, 2 buttons)
+    int count;
+    float head[8];                 // plate centre xyz, plate radius, thumbstick centre xyz, unused
+    unsigned char *tex;            // RGBA
+    int tw, th, dirty;
+    unsigned int vao, vbo, texid;  // used by the VR thread only
+    int ready;
+} ctlmodel_t;
+static ctlmodel_t g_cmod[2];
 static volatile int g_room_on;
 static float g_room_col[9] = {0.02f, 0.02f, 0.06f, 0.10f, 0.10f, 0.22f, 0.06f, 0.06f, 0.14f};
 static volatile float g_room_amb = 0.6f;
@@ -288,6 +299,48 @@ JNIEXPORT void JNICALL Java_local_pokebonkvr_VrActivity_nativeSetRoom(JNIEnv *en
     g_room_pw[slot] = w;
     g_room_ph[slot] = h;
     g_room_pdirty[slot] = 1;
+    pthread_mutex_unlock(&g_room_lock);
+}
+
+/** A hand's controller model from Java: baked corners (9 floats each), the plate/thumbstick numbers, and its texture (RGBA).
+ *  An empty call removes it, and the hand goes back to the plain built-in controller. */
+JNIEXPORT void JNICALL Java_local_pokebonkvr_VrActivity_nativeSetControllerModel(JNIEnv *env, jclass cls, jint hand, jfloatArray verts,
+                                                                                   jfloatArray head, jint w, jint h, jobject tex) {
+    if (hand < 0 || hand > 1) return;
+    float *v = NULL;
+    unsigned char *t = NULL;
+    float hd[8] = {0};
+    int n = 0;
+    if (verts && head && tex && w > 0 && h > 0) {
+        n = (*env)->GetArrayLength(env, verts) / 9;
+        void *p = (*env)->GetDirectBufferAddress(env, tex);
+        jlong cap = (*env)->GetDirectBufferCapacity(env, tex);
+        size_t need = (size_t) w * (size_t) h * 4;
+        if (n > 0 && n < 60000 && p && cap >= (jlong) need) {
+            v = malloc((size_t) n * 9 * sizeof(float));
+            t = malloc(need);
+            if (v && t) {
+                (*env)->GetFloatArrayRegion(env, verts, 0, n * 9, v);
+                (*env)->GetFloatArrayRegion(env, head, 0, 8, hd);
+                memcpy(t, p, need);
+            } else {
+                free(v);
+                free(t);
+                v = NULL;
+                t = NULL;
+            }
+        }
+    }
+    pthread_mutex_lock(&g_room_lock);
+    free(g_cmod[hand].verts);
+    free(g_cmod[hand].tex);
+    g_cmod[hand].verts = v;
+    g_cmod[hand].tex = t;
+    g_cmod[hand].count = v ? n : 0;
+    g_cmod[hand].tw = w;
+    g_cmod[hand].th = h;
+    memcpy(g_cmod[hand].head, hd, sizeof hd);
+    g_cmod[hand].dirty = 1;
     pthread_mutex_unlock(&g_room_lock);
 }
 
@@ -755,6 +808,42 @@ static const char *CTRL_FS =
     "  o = vec4(col, 1.0);\n"
     "}\n";
 
+// the real Quest controller, textured; the black top plate is repainted as a Poke Ball (red front half, white back half split
+// along the line from the plate's middle through the thumbstick, which becomes the button) and the thumbstick cap is white
+static const char *CTL2_VS =
+    "#version 300 es\n"
+    "layout(location=0) in vec3 aPos; layout(location=1) in vec3 aNrm; layout(location=2) in vec2 aUv; layout(location=3) in float aPart;\n"
+    "uniform mat4 uMVP; uniform mat3 uRot; out vec3 vP; out vec3 vNL; out vec3 vN; out vec2 vUv; out float vPart;\n"
+    "void main() { vP = aPos; vNL = aNrm; vN = uRot * aNrm; vUv = aUv; vPart = aPart; gl_Position = uMVP * vec4(aPos, 1.0); }\n";
+static const char *CTL2_FS =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "uniform sampler2D uTex; uniform vec4 uPlate; uniform vec3 uStick; uniform float uSrgb; uniform float uAmb;\n"
+    "in vec3 vP; in vec3 vNL; in vec3 vN; in vec2 vUv; in float vPart; out vec4 o;\n"
+    "void main() {\n"
+    "  vec3 col = texture(uTex, vUv).rgb;\n"
+    "  float luma = dot(col, vec3(0.3, 0.59, 0.11));\n"
+    "  vec2 q = vP.xz - uPlate.xz;\n"
+    "  vec2 dir = normalize(uStick.xz - uPlate.xz);\n"
+    "  float side = dot(q, vec2(-dir.y, dir.x));\n"
+    "  if (vPart < 0.5) {\n"
+    "    float dark = (1.0 - smoothstep(0.3, 0.5, luma)) * (1.0 - smoothstep(uPlate.w * 0.98, uPlate.w * 1.12, length(q)));\n"
+    "    vec3 paint = side > 0.0 ? vec3(0.90, 0.08, 0.10) : vec3(0.97);\n"
+    "    paint = mix(vec3(0.03), paint, smoothstep(0.0012, 0.0024, abs(side)));\n"
+    "    paint = mix(vec3(0.03), paint, smoothstep(0.0112, 0.0125, length(vP.xz - uStick.xz)));\n"
+    "    paint = mix(vec3(0.03), paint, 1.0 - smoothstep(uPlate.w * 0.90, uPlate.w * 0.96, length(q)));\n"
+    "    col = mix(col, paint, dark);\n"
+    "  } else if (vPart < 1.5) {\n"
+    "    col = vNL.y > 0.6 ? vec3(0.98) : vec3(0.05);\n"
+    "  }\n"
+    "  vec3 W = normalize(vN);\n"
+    "  float lam = 0.45 + 0.55 * max(dot(W, normalize(vec3(0.3, 0.9, 0.4))), 0.0);\n"
+    "  col *= lam * (0.8 + 0.4 * uAmb);\n"
+    "  col += vec3(0.10) * pow(max(dot(W, normalize(vec3(0.35, 0.85, 0.5))), 0.0), 24.0);\n"
+    "  if (uSrgb > 0.5) col = pow(col, vec3(2.2));\n"
+    "  o = vec4(col, 1.0);\n"
+    "}\n";
+
 // the landmark models: lit by the room's ambient light, a little sun and the screen, and fogged like everything else
 static const char *MODEL_VS =
     "#version 300 es\n"
@@ -801,7 +890,7 @@ static const char *MODEL_FS =
 static GLuint g_model;
 static GLuint g_prop, g_ball, g_vao_ball, g_vbo_ball;
 static int g_ball_verts;
-static GLuint g_ctl, g_vao_ctl, g_vbo_ctl;
+static GLuint g_ctl, g_vao_ctl, g_vbo_ctl, g_ctl2;
 static int g_ctl_verts;
 
 // ---- the controller mesh: pos, normal, colour, plate coordinates (11 floats per corner), built once ------------------
@@ -941,6 +1030,7 @@ static void gl_setup(void) {
     g_ball = program(BALL_VS, BALL_FS);
     g_model = program(MODEL_VS, MODEL_FS);
     g_ctl = program(CTRL_VS, CTRL_FS);
+    g_ctl2 = program(CTL2_VS, CTL2_FS);
     build_controller();
     glGenVertexArrays(1, &g_vao_ctl);
     glGenBuffers(1, &g_vbo_ctl);
@@ -1109,8 +1199,8 @@ static int g_view_w, g_view_h, g_has_cyl;
 static int64_t g_format;
 static XrPath g_hand[2];
 static XrActionSet g_set;
-static XrAction a_aim, a_trigger, a_squeeze, a_stick, a_stickclick, a_primary, a_secondary, a_menu, a_haptic;
-static XrSpace g_aim_space[2];
+static XrAction a_grip, a_aim, a_trigger, a_squeeze, a_stick, a_stickclick, a_primary, a_secondary, a_menu, a_haptic;
+static XrSpace g_aim_space[2], g_grip_space[2];  // grip is where the real controller's model sits
 
 static XrPath path_of(const char *s) {
     XrPath p = 0;
@@ -1297,6 +1387,7 @@ static int xr_init(void) {
     snprintf(asi.localizedActionSetName, sizeof asi.localizedActionSetName, "PokeBonk");
     CHECK(xrCreateActionSet(g_inst, &asi, &g_set));
     a_aim = make_action("aim", "Aim", XR_ACTION_TYPE_POSE_INPUT, 1);
+    a_grip = make_action("grip", "Grip", XR_ACTION_TYPE_POSE_INPUT, 1);
     a_trigger = make_action("trigger", "Trigger", XR_ACTION_TYPE_FLOAT_INPUT, 1);
     a_squeeze = make_action("squeeze", "Squeeze", XR_ACTION_TYPE_FLOAT_INPUT, 1);
     a_stick = make_action("stick", "Thumbstick", XR_ACTION_TYPE_VECTOR2F_INPUT, 1);
@@ -1306,11 +1397,13 @@ static int xr_init(void) {
     a_menu = make_action("menu", "Menu", XR_ACTION_TYPE_BOOLEAN_INPUT, 0);
     a_haptic = make_action("haptic", "Vibration", XR_ACTION_TYPE_VIBRATION_OUTPUT, 1);
 
-    XrActionSuggestedBinding b[20];
+    XrActionSuggestedBinding b[22];
     int nb = 0;
 #define BIND(act, str) do { b[nb].action = (act); b[nb].binding = path_of(str); nb++; } while (0)
     BIND(a_aim, "/user/hand/left/input/aim/pose");
     BIND(a_aim, "/user/hand/right/input/aim/pose");
+    BIND(a_grip, "/user/hand/left/input/grip/pose");
+    BIND(a_grip, "/user/hand/right/input/grip/pose");
     BIND(a_trigger, "/user/hand/left/input/trigger/value");
     BIND(a_trigger, "/user/hand/right/input/trigger/value");
     BIND(a_squeeze, "/user/hand/left/input/squeeze/value");
@@ -1342,6 +1435,8 @@ static int xr_init(void) {
         asp.subactionPath = g_hand[h];
         asp.poseInActionSpace.orientation.w = 1;
         CHECK(xrCreateActionSpace(g_session, &asp, &g_aim_space[h]));
+        asp.action = a_grip;
+        CHECK(xrCreateActionSpace(g_session, &asp, &g_grip_space[h]));
     }
     return 1;
 }
@@ -1387,7 +1482,8 @@ typedef struct {
     v3 pos, ax, ay, az;  // position and the pose's three axes (az points backwards, so the ray is -az)
 } hand_t;
 
-static hand_t g_hp[2];
+static hand_t g_hp[2];  // aim poses: where the ray and the Poke Ball are
+static hand_t g_gp[2];  // grip poses: where the real controller's model is
 static float g_in[32];
 // g_in layout: 0..16 gamepad buttons, 17..20 gamepad axes, 21 panel under the ray (0 none, 1 screen, 2 keyboard,
 // 3 settings, 4 menu), 22 u, 23 v, 24 trigger of the hand holding the Poke Ball, 25 that hand's stick up/down (up positive),
@@ -1514,6 +1610,17 @@ static void update_input(XrTime display_time, const XrView views[2]) {
             g_hp[h].ax = quat_rotate(loc.pose.orientation, v3make(1, 0, 0));
             g_hp[h].ay = quat_rotate(loc.pose.orientation, v3make(0, 1, 0));
             g_hp[h].az = quat_rotate(loc.pose.orientation, v3make(0, 0, 1));
+        }
+        g_gp[h].valid = 0;
+        XrSpaceLocation gl2 = {XR_TYPE_SPACE_LOCATION};
+        if (XR_SUCCEEDED(xrLocateSpace(g_grip_space[h], g_space, display_time, &gl2)) &&
+            (gl2.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) &&
+            (gl2.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT)) {
+            g_gp[h].valid = 1;
+            g_gp[h].pos = v3make(gl2.pose.position.x, gl2.pose.position.y, gl2.pose.position.z);
+            g_gp[h].ax = quat_rotate(gl2.pose.orientation, v3make(1, 0, 0));
+            g_gp[h].ay = quat_rotate(gl2.pose.orientation, v3make(0, 1, 0));
+            g_gp[h].az = quat_rotate(gl2.pose.orientation, v3make(0, 0, 1));
         }
     }
 
@@ -1753,6 +1860,47 @@ static void draw_box(mat4 vp, v3 c, v3 ax, v3 ay, v3 az, v3 size, float r, float
 /** New room pictures from Java become textures (on the VR thread, where the GL context is). */
 static void room_upload(void) {
     pthread_mutex_lock(&g_room_lock);
+    for (int h = 0; h < 2; h++) {  // new controller models
+        ctlmodel_t *m = &g_cmod[h];
+        if (!m->dirty) continue;
+        m->dirty = 0;
+        if (m->verts && m->count > 0 && m->tex) {
+            if (!m->vao) {
+                glGenVertexArrays(1, &m->vao);
+                glGenBuffers(1, &m->vbo);
+                glGenTextures(1, &m->texid);
+            }
+            glBindVertexArray(m->vao);
+            glBindBuffer(GL_ARRAY_BUFFER, m->vbo);
+            glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr) m->count * 36, m->verts, GL_STATIC_DRAW);
+            glEnableVertexAttribArray(0);
+            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 36, (void *) 0);
+            glEnableVertexAttribArray(1);
+            glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 36, (void *) 12);
+            glEnableVertexAttribArray(2);
+            glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, 36, (void *) 24);
+            glEnableVertexAttribArray(3);
+            glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, 36, (void *) 32);
+            glBindVertexArray(0);
+            glBindTexture(GL_TEXTURE_2D, m->texid);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, m->tw, m->th, 0, GL_RGBA, GL_UNSIGNED_BYTE, m->tex);
+            glGenerateMipmap(GL_TEXTURE_2D);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glBindTexture(GL_TEXTURE_2D, 0);
+            m->ready = 1;
+            vlog("controller model %d: %d corners, %dx%d texture", h, m->count, m->tw, m->th);
+        } else {
+            m->ready = 0;
+        }
+        free(m->verts);
+        free(m->tex);
+        m->verts = NULL;
+        m->tex = NULL;
+    }
     for (int s = 0; s < ROOM_SLOTS; s++) {
         if (!g_room_pdirty[s]) continue;
         g_room_pdirty[s] = 0;
@@ -1944,18 +2092,43 @@ static void draw_controller_at(mat4 vp, v3 o, v3 ax, v3 ay, v3 az) {
     glDrawArrays(GL_TRIANGLES, 0, g_ctl_verts);
 }
 
+/** The real Quest controller model for a hand (grip pose), if Java gave us one; returns 0 when there is none. */
+static int draw_real_controller(mat4 vp, int h, v3 o, v3 ax, v3 ay, v3 az, int room) {
+    ctlmodel_t *m = &g_cmod[h];
+    if (!m->ready) return 0;
+    glUseProgram(g_ctl2);
+    mat4 mvp = m4_mul(vp, m4_basis(o, ax, ay, az));
+    float rot[9] = {ax.x, ax.y, ax.z, ay.x, ay.y, ay.z, az.x, az.y, az.z};
+    glUniformMatrix4fv(glGetUniformLocation(g_ctl2, "uMVP"), 1, GL_FALSE, mvp.m);
+    glUniformMatrix3fv(glGetUniformLocation(g_ctl2, "uRot"), 1, GL_FALSE, rot);
+    glUniform1f(glGetUniformLocation(g_ctl2, "uSrgb"), g_srgb ? 1.0f : 0.0f);
+    glUniform1f(glGetUniformLocation(g_ctl2, "uAmb"), ambient_now(room));
+    glUniform4f(glGetUniformLocation(g_ctl2, "uPlate"), m->head[0], m->head[1], m->head[2], m->head[3]);
+    glUniform3f(glGetUniformLocation(g_ctl2, "uStick"), m->head[4], m->head[5], m->head[6]);
+    glUniform1i(glGetUniformLocation(g_ctl2, "uTex"), 0);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, m->texid);
+    glBindVertexArray(m->vao);
+    glDrawArrays(GL_TRIANGLES, 0, m->count);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    return 1;
+}
+
 /** The hands: a Touch controller with a Poke Ball painted on it in each, except the hand holding the Poke Ball, which also
  *  has the red laser coming out of the ball's button. Drawn into the eye's picture, and again (alone) over the screen. */
 static void draw_hands(mat4 vp, int room) {
     glEnable(GL_DEPTH_TEST);
     glDisable(GL_BLEND);
     glDepthMask(GL_TRUE);
-    glUseProgram(g_ctl);
-    glUniform1f(glGetUniformLocation(g_ctl, "uSrgb"), g_srgb ? 1.0f : 0.0f);
-    glUniform1f(glGetUniformLocation(g_ctl, "uAmb"), ambient_now(room));
-    glBindVertexArray(g_vao_ctl);
     for (int h = 0; h < 2; h++) {
-        if (g_hp[h].valid && h != g_hold) draw_controller_at(vp, g_hp[h].pos, g_hp[h].ax, g_hp[h].ay, g_hp[h].az);
+        if (h == g_hold) continue;
+        if (g_gp[h].valid && draw_real_controller(vp, h, g_gp[h].pos, g_gp[h].ax, g_gp[h].ay, g_gp[h].az, room)) continue;
+        if (!g_hp[h].valid) continue;
+        glUseProgram(g_ctl);  // no real model for this hand: the plain built-in controller
+        glUniform1f(glGetUniformLocation(g_ctl, "uSrgb"), g_srgb ? 1.0f : 0.0f);
+        glUniform1f(glGetUniformLocation(g_ctl, "uAmb"), ambient_now(room));
+        glBindVertexArray(g_vao_ctl);
+        draw_controller_at(vp, g_hp[h].pos, g_hp[h].ax, g_hp[h].ay, g_hp[h].az);
     }
     if (g_hold >= 0 && g_hp[g_hold].valid) {
         hand_t *p = &g_hp[g_hold];
@@ -2007,11 +2180,13 @@ static void draw_stations(mat4 vp, int room) {
         draw_ball_at(vp, c, ax, ay, az, 0.042f, 0.0f, v3make(1, 1, 1), 1.0f);
     }
     // the Touch controllers, standing side by side
-    glUseProgram(g_ctl);
-    glUniform1f(glGetUniformLocation(g_ctl, "uSrgb"), g_srgb ? 1.0f : 0.0f);
-    glUniform1f(glGetUniformLocation(g_ctl, "uAmb"), ambient_now(room));
-    glBindVertexArray(g_vao_ctl);
     for (int s = -1; s <= 1; s += 2) {
+        int h = s < 0 ? 0 : 1;  // the left controller on the left, the right one on the right
+        if (draw_real_controller(vp, h, v3add(g_stn[1], v3mul(right, 0.06f * s)), right, up, back, room)) continue;
+        glUseProgram(g_ctl);
+        glUniform1f(glGetUniformLocation(g_ctl, "uSrgb"), g_srgb ? 1.0f : 0.0f);
+        glUniform1f(glGetUniformLocation(g_ctl, "uAmb"), ambient_now(room));
+        glBindVertexArray(g_vao_ctl);
         v3 o = v3add(g_stn[1], v3add(v3mul(right, 0.045f * s), v3add(v3mul(up, 0.04f), v3mul(back, -0.07f))));
         draw_controller_at(vp, o, right, up, back);
     }

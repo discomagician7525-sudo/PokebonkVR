@@ -1,10 +1,10 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <!-- PokeBonk VR: the PokeBonk game on a big curved screen in VR, with the Touch controllers presented to
      the page as a gamepad. Game by CHARCHER, VR port by NICEGUY. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="app.pokebonkvr"
-    android:versionCode="2"
-    android:versionName="1.1">
+    android:versionCode="3"
+    android:versionName="1.1.1">
 
     <uses-sdk android:minSdkVersion="32" android:targetSdkVersion="32" />
     <uses-permission android:name="android.permission.INTERNET" />
@@ -53,3 +53,4 @@
         </activity>
     </application>
 </manifest>
+

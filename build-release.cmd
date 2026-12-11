@@ -14,7 +14,7 @@ if "%SDK%"=="" set "SDK=D:\Android\Sdk"
 set "BT=%SDK%\build-tools\36.0.0"
 set "ANDROID_JAR=%SDK%\platforms\android-36\android.jar"
 set "NDK=%SDK%\ndk\27.2.12479018"
-set "APK=%OUT%\PokeBonkVR-1.1.apk"
+set "APK=%OUT%\PokeBonkVR-1.1.1.apk"
 set "JAVAC=javac"
 set "JAR=jar"
 if not "%JAVA_HOME%"=="" (
@@ -44,6 +44,7 @@ copy /y "%XR%\jni\arm64-v8a\libopenxr_loader.so" "%OUT%\stage\lib\arm64-v8a\" >n
 
 rem --- assets and the icon
 copy /y "%ROOT%\src\android\assets\shim.js" "%OUT%\stage\assets\" >nul || exit /b 1
+xcopy /y /i /q "%ROOT%\src\android\assets\ctl" "%OUT%\stage\assets\ctl\" >nul || exit /b 1
 "%BT%\aapt2.exe" compile --dir "%ROOT%\src\android\res" -o "%OUT%\res.zip" || exit /b 1
 
 rem --- package, align, sign
@@ -62,3 +63,4 @@ call "%BT%\apksigner.bat" sign --ks "%ROOT%\keys\release.jks" --ks-pass pass:%KS
 call "%BT%\apksigner.bat" verify "%APK%" || exit /b 1
 echo APK-OK %APK%
 exit /b 0
+

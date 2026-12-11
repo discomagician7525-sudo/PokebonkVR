@@ -114,6 +114,8 @@ public class VrActivity extends Activity {
 
     private static native void nativeRecenter();
 
+    private static native void nativeSetControllerModel(int hand, float[] verts, float[] head, int w, int h, ByteBuffer tex);
+
     private static native void nativeSetRoom(int slot, int width, int height, java.nio.ByteBuffer pixels);
 
     private static native void nativeSetRoomTheme(float[] colours, float light, boolean on, boolean lobby);
@@ -211,6 +213,7 @@ public class VrActivity extends Activity {
         nativeSetScreen(SW, SH);
         nativeSetLook(GLOWS[glowIdx]);
         pushDisplay();
+        loadControllerModels();
         registerInstallReceiver();
         buildWebView();
         root = new FrameLayout(this);
@@ -846,6 +849,55 @@ public class VrActivity extends Activity {
 
     private void redrawMenu() {
         nativeSetPanel(1, Panels.WR_W, Panels.WR_H, panels.drawMenu(keyboardOpen, settingsOpen, hoverMenu, updateLabel));
+    }
+
+    /**
+     * Loads the real controller models for this headset (assets/ctl, baked by tools/bake-controllers.js): the Quest 2 ones on a
+     * Quest 2, the Quest 3 ones on a Quest 3, 3S or Pro. If anything goes wrong the hands keep the plain built-in controller.
+     */
+    private void loadControllerModels() {
+        new Thread(() -> {
+            String device = android.os.Build.MODEL == null ? "" : android.os.Build.MODEL.toLowerCase(Locale.ROOT);
+            String set = device.contains("quest 2") || device.equals("quest") ? "quest2" : "quest3";
+            Log.i(TAG, "controllers: device \"" + device + "\" uses the " + set + " models");
+            for (int hand = 0; hand < 2; hand++) {
+                String name = set + (hand == 0 ? "-left" : "-right");
+                try {
+                    byte[] bin;
+                    try (InputStream in = getAssets().open("ctl/" + name + ".bin")) {
+                        bin = readAll(in);
+                    }
+                    ByteBuffer bb = ByteBuffer.wrap(bin).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                    int count = bb.getInt();
+                    float[] head = new float[8];
+                    for (int i = 0; i < 8; i++) {
+                        head[i] = bb.getFloat();
+                    }
+                    float[] verts = new float[count * 9];
+                    bb.asFloatBuffer().get(verts);
+                    byte[] png;
+                    try (InputStream in = getAssets().open("ctl/" + name + ".tex")) {
+                        png = readAll(in);
+                    }
+                    android.graphics.BitmapFactory.Options opts = new android.graphics.BitmapFactory.Options();
+                    opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+                    Bitmap tex = android.graphics.BitmapFactory.decodeByteArray(png, 0, png.length, opts);
+                    if (tex == null) {
+                        throw new java.io.IOException("texture did not decode");
+                    }
+                    if (tex.getWidth() > 1024) {
+                        tex = Bitmap.createScaledBitmap(tex, 1024, 1024, true);
+                    }
+                    ByteBuffer px = ByteBuffer.allocateDirect(tex.getWidth() * tex.getHeight() * 4);
+                    tex.copyPixelsToBuffer(px);
+                    px.rewind();
+                    nativeSetControllerModel(hand, verts, head, tex.getWidth(), tex.getHeight(), px);
+                } catch (Exception e) {
+                    Log.w(TAG, "controller model " + name + ": " + e);
+                    nativeSetControllerModel(hand, null, null, 0, 0, null);
+                }
+            }
+        }, "controller-models").start();
     }
 
     private void pushDisplay() {

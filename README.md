@@ -22,7 +22,7 @@ the game is stored in this repository or inside the APK.
 
 ## Install
 
-Download the APK, then sideload it (Meta Quest Developer Hub, SideQuest, or `adb install PokeBonkVR-1.1.apk`).
+Download the APK, then sideload it (Meta Quest Developer Hub, SideQuest, or `adb install PokeBonkVR-1.1.1.apk`).
 It appears in the library under *Unknown sources*; opening it goes straight into VR.
 
 ## Build
@@ -34,7 +34,7 @@ set ANDROID_HOME=D:\Android\Sdk
 build-release.cmd
 ```
 
-The APK is written to `build-release\PokeBonkVR-1.1.apk`. It is signed with `keys\release.jks` if you have created one
+The APK is written to `build-release\PokeBonkVR-1.1.1.apk`. It is signed with `keys\release.jks` if you have created one
 (`keytool -genkeypair -keystore keys\release.jks -alias pokebonkvr ...`, password in `keys\release-pass.txt`), otherwise
 with the standard Android debug key, which is fine for trying it out.
 
@@ -60,3 +60,11 @@ OpenXR loader in `vendor/` is Apache-2.0 and keeps its own license.
 PokeBonk is by CHARCHER. PokÃ©mon and the PokÃ© Ball design belong to Nintendo, Creatures and Game Freak; this project is an
 unofficial fan viewer and is not affiliated with any of them.
 
+
+## Third-party assets
+
+The controller models in `vendor/controllers` (Quest 2 `oculus-touch-v3`, Quest 3 `meta-quest-touch-plus`) come from the
+[WebXR input-profiles](https://github.com/immersive-web/webxr-input-profiles) project, MIT licensed (see
+`vendor/controllers/LICENSE-assets-MIT.txt`). `tools/bake-controllers.js` turns them into the files in
+`src/android/assets/ctl`. The Poké Ball paint is added by the app's shader. The models depict the manufacturer's controllers;
+that licence does not grant any right to the device makers' trademarks.
